@@ -31,7 +31,7 @@ use crate::ui::bridge::backend;
 use crate::ui::i18n::t;
 use crate::ui::theme;
 
-/// The terminal font ships with the app so CJK text lines up on every platform.
+/// The default terminal font ships with the app so CJK text lines up on every platform.
 /// Core Text files the bundled font under its typographic family (name ID 16); asking for
 /// "Sarasa Term TC SemiBold" misses it and lands on Helvetica unless Sarasa is installed.
 pub const FONT_FAMILY: &str = "Sarasa Term TC";
@@ -81,6 +81,7 @@ pub enum CursorKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TerminalConfig {
+    pub font_family: String,
     pub font_size: f32,
     pub cursor_style: CursorKind,
     pub cursor_blink: bool,
@@ -92,6 +93,7 @@ pub struct TerminalConfig {
 impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
+            font_family: FONT_FAMILY.to_string(),
             font_size: 14.,
             cursor_style: CursorKind::Block,
             cursor_blink: true,
@@ -553,7 +555,11 @@ impl TerminalView {
     }
 
     fn font(&self) -> Font {
-        font(FONT_FAMILY)
+        // Glyphs the chosen font lacks (CJK, mostly) still come from the bundled font.
+        Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec![FONT_FAMILY.to_string()])),
+            ..font(self.config.font_family.clone())
+        }
     }
 
     // --- Keyboard -----------------------------------------------------------

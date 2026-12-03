@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::select::{Select, SelectEvent};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, IndexPath, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -86,6 +86,7 @@ pub struct SettingsView {
     store: Entity<Store>,
     category: Category,
     language: Entity<ChoiceSelect>,
+    font_family: Entity<SelectState<SearchableVec<SharedString>>>,
     font_size: Entity<InputState>,
     scrollback: Entity<InputState>,
     cursor_style: Entity<ChoiceSelect>,
@@ -140,6 +141,22 @@ impl SettingsView {
         ];
         let cursor_style =
             common::new_select(cursor_styles, &code(terminal.cursor_style), window, cx);
+        let mut families = cx.text_system().all_font_names();
+        families.sort();
+        families.dedup();
+        let font_index = families
+            .iter()
+            .position(|family| *family == terminal.font_family);
+        let families: Vec<SharedString> = families.into_iter().map(Into::into).collect();
+        let font_family = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(families),
+                font_index.map(IndexPath::new),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
         let font_size =
             cx.new(|cx| InputState::new(window, cx).default_value(terminal.font_size.to_string()));
         let scrollback =
@@ -175,6 +192,15 @@ impl SettingsView {
                     }
                 },
             ),
+            cx.subscribe(
+                &font_family,
+                |this, select, _: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                    if let Some(family) = select.read(cx).selected_value() {
+                        let family = family.to_string();
+                        this.set_terminal(|config| config.font_family = family, cx);
+                    }
+                },
+            ),
             cx.subscribe(&font_size, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     this.save_numbers(cx);
@@ -207,6 +233,7 @@ impl SettingsView {
             store,
             category: Category::General,
             language,
+            font_family,
             font_size,
             scrollback,
             cursor_style,
@@ -617,6 +644,11 @@ impl SettingsView {
                 Some(t("Appearance")),
                 None,
                 vec![
+                    row(
+                        t("Font"),
+                        None,
+                        wide(Select::new(&self.font_family).small()),
+                    ),
                     row(
                         t("Font size"),
                         None,

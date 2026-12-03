@@ -359,6 +359,10 @@ impl Store {
         let terminal = &config["terminal"];
         let defaults = TerminalConfig::default();
         TerminalConfig {
+            font_family: terminal["fontFamily"]
+                .as_str()
+                .filter(|family| !family.is_empty())
+                .map_or(defaults.font_family, str::to_string),
             font_size: terminal["fontSize"]
                 .as_f64()
                 .map_or(defaults.font_size, |size| size as f32),
@@ -380,6 +384,7 @@ impl Store {
     pub fn set_terminal_config(&mut self, terminal: TerminalConfig, cx: &mut Context<Self>) {
         let mut config = self.config();
         config["terminal"] = json!({
+            "fontFamily": terminal.font_family,
             "fontSize": terminal.font_size,
             "cursorStyle": terminal.cursor_style,
             "cursorBlink": terminal.cursor_blink,
