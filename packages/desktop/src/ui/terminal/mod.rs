@@ -32,7 +32,9 @@ use crate::ui::i18n::t;
 use crate::ui::theme;
 
 /// The terminal font ships with the app so CJK text lines up on every platform.
-pub const FONT_FAMILY: &str = "Sarasa Term TC SemiBold";
+/// Core Text files the bundled font under its typographic family (name ID 16); asking for
+/// "Sarasa Term TC SemiBold" misses it and lands on Helvetica unless Sarasa is installed.
+pub const FONT_FAMILY: &str = "Sarasa Term TC";
 const BLINK_INTERVAL: Duration = Duration::from_millis(600);
 /// Space between the terminal area's edges and the grid, on every side.
 const PADDING: Pixels = px(14.);
