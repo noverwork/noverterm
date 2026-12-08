@@ -45,7 +45,14 @@ const IMAGE_URI: &str = "noverterm-image:";
 const MAX_IMAGES: usize = 64;
 
 /// What the previous front end (xterm.js' link addon) recognised as a URL.
-const URL_PATTERN: &str = r#"(https?|HTTPS?)://[^\s"'!*(){}|\\^<>`]*[^\s"':,.!?{}|\\^~\[\]`()<>]"#;
+/// East Asian text belongs to it only right after a delimiter (`/wiki/台灣`,
+/// `?q=中文`); glued to anything else it is prose (`/pull/298的說明`), and
+/// East Asian punctuation always ends the URL.
+const URL_PATTERN: &str = concat!(
+    r#"(https?|HTTPS?)://"#,
+    r#"(?:[/?#=&_-][\u{3040}-\u{9FFF}\u{AC00}-\u{D7AF}]+|[^\s"'!*(){}|\\^<>`\u{2E80}-\u{FFEF}])*"#,
+    r#"(?:[/?#=&_-][\u{3040}-\u{9FFF}\u{AC00}-\u{D7AF}]+|[^\s"':,.!?{}|\\^~\[\]`()<>\u{2E80}-\u{FFEF}])"#,
+);
 
 // The window binds Tab to focus traversal and Copy to the platform copy key;
 // inside a terminal both belong to the terminal, so the more specific
@@ -1651,6 +1658,33 @@ mod view_tests {
         assert_eq!(
             (range.start().column, range.end().column),
             (Column(0), Column(4))
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn east_asian_text_is_in_a_link_only_after_a_delimiter() {
+        let mut terminal = Harness::new();
+        terminal
+            .feed("：https://example.com/pull/298（分支 fix）、https://example.com/b的頁面\r\n");
+        terminal.feed("看https://zh.wikipedia.org/wiki/台灣?q=中文&x=1。");
+        let link = |line, column| {
+            move |view: &TerminalView| {
+                view.link_at(GridPoint::new(Line(line), Column(column)))
+                    .map(|(link, _)| link)
+            }
+        };
+        assert_eq!(
+            terminal.read(link(0, 4)).as_deref(),
+            Some("https://example.com/pull/298")
+        );
+        assert_eq!(terminal.read(link(0, 32)), None);
+        assert_eq!(
+            terminal.read(link(0, 46)).as_deref(),
+            Some("https://example.com/b")
+        );
+        assert_eq!(
+            terminal.read(link(1, 4)).as_deref(),
+            Some("https://zh.wikipedia.org/wiki/台灣?q=中文&x=1")
         );
     }
 
