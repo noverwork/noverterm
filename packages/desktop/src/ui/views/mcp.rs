@@ -9,6 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -758,6 +759,9 @@ fn client_snippet(client: usize, url: &str, token: &str) -> String {
     serde_json::to_string_pretty(&config).unwrap_or_default()
 }
 
+/// The page's tabs; `McpView::tab` indexes them.
+const TABS: [&str; 3] = ["Settings", "Tools", "Activity"];
+
 pub struct McpView {
     store: Entity<Store>,
     events: Option<Entity<McpEvents>>,
@@ -767,6 +771,8 @@ pub struct McpView {
     error: Option<SharedString>,
     /// Index into `CLIENTS`.
     client: usize,
+    /// Index into `TABS`.
+    tab: usize,
     reveal: bool,
     /// Which copy button was just used.
     copied: Option<&'static str>,
@@ -805,6 +811,7 @@ impl McpView {
             saving: false,
             error: None,
             client: 0,
+            tab: 0,
             reveal: false,
             copied: None,
             confirming_regenerate: false,
@@ -903,10 +910,8 @@ impl McpView {
             .label(t("Copy"))
             .on_click(cx.listener(move |this, _, _, cx| this.copy(key, text.clone(), cx)))
     }
-}
 
-impl Render for McpView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings(&self, cx: &Context<Self>) -> Div {
         let saving = self.saving;
         let settings = self.status.as_ref().map(|status| status.settings);
         let allow_local = settings.is_some_and(|settings| settings.allow_local_terminal);
@@ -1102,94 +1107,121 @@ impl Render for McpView {
                 None => t("Terminal"),
             };
             let shown = client_snippet(self.client, url, if self.reveal { token } else { MASK });
-            body = body
-                .child(
-                    v_flex()
-                        .gap_3()
-                        .child(common::section_title(t("Connect a client")))
-                        .child(h_flex().flex_wrap().gap_1().children(tabs))
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme::STENCIL_MUTE)
-                                                .child(file),
-                                        )
-                                        .child(self.copy_button(
-                                            "copy-snippet",
-                                            client_snippet(self.client, url, token),
-                                            cx,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded(theme::RADIUS)
-                                        .border_1()
-                                        .border_color(theme::hairline())
-                                        .bg(theme::PORT)
-                                        .text_size(px(11.))
-                                        .text_color(theme::STENCIL_DIM)
-                                        .child(shown),
-                                ),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .gap_3()
-                        .child(common::section_title(t("Tools")))
-                        .child(v_flex().gap_2().children(TOOLS.map(|(name, description)| {
-                            h_flex()
-                                .gap_3()
-                                .child(div().w(px(160.)).flex_shrink_0().text_xs().child(name))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme::STENCIL_DIM)
-                                        .child(t(description)),
-                                )
-                        }))),
-                );
-        }
-
-        let activity = self.events.as_ref().map(|events| &events.read(cx).activity);
-        if let Some(activity) = activity.filter(|activity| !activity.is_empty()) {
             body = body.child(
                 v_flex()
                     .gap_3()
-                    .child(common::section_title(t("Recent MCP commands")))
-                    .child(v_flex().gap_1().children(activity.iter().map(|logged| {
-                        h_flex()
-                            .gap_2()
-                            .text_xs()
+                    .child(common::section_title(t("Connect a client")))
+                    .child(h_flex().flex_wrap().gap_1().children(tabs))
+                    .child(
+                        v_flex()
+                            .gap_1()
                             .child(
-                                div()
-                                    .text_color(activity_tone(&logged.entry))
-                                    .child(activity_label(&logged.entry)),
+                                h_flex()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div().text_xs().text_color(theme::STENCIL_MUTE).child(file),
+                                    )
+                                    .child(self.copy_button(
+                                        "copy-snippet",
+                                        client_snippet(self.client, url, token),
+                                        cx,
+                                    )),
                             )
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .text_color(theme::STENCIL_MUTE)
-                                    .child(logged.entry.host_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(logged.entry.command.clone()),
-                            )
-                    }))),
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(theme::RADIUS)
+                                    .border_1()
+                                    .border_color(theme::hairline())
+                                    .bg(theme::PORT)
+                                    .text_size(px(11.))
+                                    .text_color(theme::STENCIL_DIM)
+                                    .child(shown),
+                            ),
+                    ),
             );
         }
 
-        common::page("MCP".into(), div(), common::page_body("mcp").child(body))
+        body
+    }
+
+    fn render_activity(&self, cx: &Context<Self>) -> AnyElement {
+        let activity = self.events.as_ref().map(|events| &events.read(cx).activity);
+        let Some(activity) = activity.filter(|activity| !activity.is_empty()) else {
+            return common::empty_state(t("No agent has used noverterm yet.")).into_any_element();
+        };
+        v_flex()
+            .gap_1()
+            .children(activity.iter().map(|logged| {
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .w_16()
+                            .flex_shrink_0()
+                            .text_color(activity_tone(&logged.entry))
+                            .child(activity_label(&logged.entry)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(theme::STENCIL_MUTE)
+                            .child(logged.entry.host_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(logged.entry.command.clone()),
+                    )
+                    .child(
+                        div()
+                            .ml_auto()
+                            .flex_shrink_0()
+                            .text_color(theme::STENCIL_FAINT)
+                            .child(clock(logged.at)),
+                    )
+            }))
+            .into_any_element()
+    }
+}
+
+fn render_tools() -> Div {
+    v_flex().gap_2().children(TOOLS.map(|(name, description)| {
+        h_flex()
+            .gap_3()
+            .child(div().w(px(160.)).flex_shrink_0().text_xs().child(name))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme::STENCIL_DIM)
+                    .child(t(description)),
+            )
+    }))
+}
+
+impl Render for McpView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // One scroll area per tab, so each keeps its own position.
+        let (id, content) = match self.tab {
+            0 => ("mcp", self.render_settings(cx).into_any_element()),
+            1 => ("mcp-tools", render_tools().into_any_element()),
+            _ => ("mcp-activity", self.render_activity(cx)),
+        };
+        common::page(
+            "MCP".into(),
+            TabBar::new("mcp-tabs")
+                .underline()
+                .selected_index(self.tab)
+                .on_click(cx.listener(|this, index: &usize, _, cx| {
+                    this.tab = *index;
+                    cx.notify();
+                }))
+                .children(TABS.map(t)),
+            common::page_body(id).child(content),
+        )
     }
 }
