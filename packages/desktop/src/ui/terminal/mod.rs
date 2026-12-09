@@ -1136,6 +1136,7 @@ impl TerminalView {
         }
         let line_start = self.term.line_search_left(point);
         let line_end = self.term.line_search_right(point);
+        let text = |from, to| self.term.bounds_to_string(from, to).replace('\n', "");
         if let Some(link) = grid[point]
             .hyperlink()
             .filter(|link| !link.uri().starts_with(IMAGE_URI))
@@ -1156,7 +1157,23 @@ impl TerminalView {
                 }
                 end = next;
             }
-            return Some((link.uri().to_string(), start..=end));
+            // A link that shows its own address says no more than the text
+            // does, and a Markdown autolink runs on into `（分支`: end it
+            // where the same URL would end as plain text.
+            let uri = link.uri();
+            let typed = (text(start, end) == uri)
+                .then(|| {
+                    let mut regex = self.url_regex.borrow_mut();
+                    RegexIter::new(start, end, Direction::Right, &self.term, &mut regex).next()
+                })
+                .flatten()
+                .filter(|typed| *typed.start() == start && *typed.end() != end);
+            return match typed {
+                Some(typed) => typed
+                    .contains(&point)
+                    .then(|| (text(start, *typed.end()), typed)),
+                None => Some((uri.to_string(), start..=end)),
+            };
         }
         let mut regex = self.url_regex.borrow_mut();
         let found = RegexIter::new(
@@ -1167,11 +1184,7 @@ impl TerminalView {
             &mut regex,
         )
         .find(|found| found.contains(&point))?;
-        let url = self
-            .term
-            .bounds_to_string(*found.start(), *found.end())
-            .replace('\n', "");
-        Some((url, found))
+        Some((text(*found.start(), *found.end()), found))
     }
 
     // --- Focus --------------------------------------------------------------
@@ -1658,6 +1671,28 @@ mod view_tests {
         assert_eq!(
             (range.start().column, range.end().column),
             (Column(0), Column(4))
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn osc8_links_showing_their_own_address_end_like_typed_urls() {
+        let mut terminal = Harness::new();
+        let url = "https://example.com/pull/298";
+        terminal.feed(&format!(
+            "\x1b]8;;{url}（分支\x1b\\{url}（分支\x1b]8;;\x1b\\ x）\r\n"
+        ));
+        terminal.feed("\x1b]8;;mailto:a@example.com\x1b\\mailto:a@example.com\x1b]8;;\x1b\\");
+        let link = |line, column| {
+            move |view: &TerminalView| {
+                view.link_at(GridPoint::new(Line(line), Column(column)))
+                    .map(|(link, _)| link)
+            }
+        };
+        assert_eq!(terminal.read(link(0, 4)).as_deref(), Some(url));
+        assert_eq!(terminal.read(link(0, 30)), None);
+        assert_eq!(
+            terminal.read(link(1, 4)).as_deref(),
+            Some("mailto:a@example.com")
         );
     }
 
