@@ -157,7 +157,10 @@ mod shots {
                 .await
                 .expect("known host");
             // The default port may belong to a running noverterm.
-            let mcp = desktop_lib::mcp::McpSettings { port: 47399, allow_local_terminal: false };
+            let mcp = desktop_lib::mcp::McpSettings {
+                port: 47399,
+                ..Default::default()
+            };
             if let Err(error) = desktop_lib::mcp::mcp_configure(app.clone(), mcp).await {
                 println!("screenshots: MCP server not started: {error}");
             }
@@ -334,6 +337,49 @@ mod shots {
             stage.settle(Duration::from_millis(300));
             stage.shoot("assistant");
         }
+
+        let out = stage.out.clone();
+        drop(stage);
+        let mut stage = open_stage(&app, out, 1200., 800.);
+        stage.store(|store, cx| store.connect_local(None, None, cx));
+        let (previous, text) = stage.store(|store, cx| {
+            let host = || {
+                serde_json::from_value(serde_json::json!({
+                    "id": "api-01", "name": "API-01", "target": "deploy@10.0.0.11:22"
+                }))
+                .expect("observer host")
+            };
+            let previous = store
+                .observations
+                .start("demo-ls".into(), host(), "ls", false);
+            let run =
+                store
+                    .observations
+                    .start("demo-text".into(), host(), "uptime && df -h", false);
+            store.open_observer("api-01", cx);
+            (previous, run)
+        });
+        previous.running();
+        previous.data(b"app  config  logs  releases\n");
+        text.running();
+        text.data(b" 09:42:11 up 12 days,  3:49,  2 users,  load average: 0.18, 0.21, 0.17\nFilesystem      Size  Used Avail Use% Mounted on\n/dev/sda2        80G   32G   48G  40% /\n");
+        text.data(b"df: /run/user/1001: Permission denied\n");
+        stage.settle(Duration::from_millis(300));
+        stage.shoot("mcp-observer-output");
+
+        let pty = stage.store(|store, _| {
+            let host = store.observer_tabs.first().expect("observer tab").clone();
+            store
+                .observations
+                .start("demo-pty".into(), host, "top", true)
+        });
+        pty.running();
+        pty.data(b"\x1b[?1049h\x1b[Htop - 09:42:11 up 12 days,  3:49,  2 users\r\nTasks: 107 total,   1 running, 106 sleeping\r\n\x1b[7m    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM COMMAND     \x1b[0m\r\n    591 deploy    20   0  185536  19440  14592 R   1.7   0.2 top\r\n");
+        stage.settle(Duration::from_millis(300));
+        stage.shoot("mcp-observer-pty");
+        drop((previous, text, pty));
+        stage.settle(Duration::from_millis(300));
+        stage.shoot("mcp-observer-idle");
     }
 
     /// The landing page's screenshots (docs/assets/shots), in English with demo
@@ -500,7 +546,10 @@ mod shots {
                     .expect("link");
                 }
 
-                let mcp = desktop_lib::mcp::McpSettings { port: 47322, allow_local_terminal: false };
+                let mcp = desktop_lib::mcp::McpSettings {
+                    port: 47322,
+                    ..Default::default()
+                };
                 desktop_lib::mcp::mcp_configure(app.clone(), mcp).await.expect("MCP server");
 
                 Seeded {

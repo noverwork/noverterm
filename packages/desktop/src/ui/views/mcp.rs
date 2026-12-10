@@ -371,12 +371,19 @@ pub struct StatusLine {
     open: bool,
     error: Option<SharedString>,
     _subscription: Subscription,
+    _observer_subscription: Subscription,
 }
 
 impl StatusLine {
     pub fn new(events: Entity<McpEvents>, cx: &mut Context<Self>) -> Self {
+        let store = store(cx);
         Self {
-            store: store(cx),
+            _observer_subscription: cx.observe(&store, |this, _, cx| {
+                if this.open {
+                    cx.notify();
+                }
+            }),
+            store,
             _subscription: cx.observe(&events, |_, _, cx| cx.notify()),
             events,
             open: false,
@@ -452,6 +459,44 @@ impl StatusLine {
         let mut body = v_flex().gap_4().p_3();
         if let Some(error) = &self.error {
             body = body.child(div().text_color(theme::RED_TEXT).child(error.clone()));
+        }
+        let mut seen_hosts = HashSet::new();
+        let observed: Vec<_> = self
+            .store
+            .read(cx)
+            .observations
+            .runs()
+            .into_iter()
+            .rev()
+            .filter(|run| seen_hosts.insert(run.host.id.clone()))
+            .map(|run| run.host.clone())
+            .collect();
+        if !observed.is_empty() {
+            body = body.child(
+                section(t("SSH observations")).child(
+                    v_flex()
+                        .id("observed-hosts")
+                        .max_h(px(160.))
+                        .overflow_y_scroll()
+                        .children(observed.into_iter().map(|host| {
+                            row()
+                                .child(div().flex_1().min_w_0().truncate().child(host.name.clone()))
+                                .child(
+                                    Button::new(SharedString::from(format!("observe-{}", host.id)))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(t("Observe"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open = false;
+                                            this.store.update(cx, |store, cx| {
+                                                store.open_observer(&host.id, cx)
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                        })),
+                ),
+            );
         }
         if !events.live.running.is_empty() {
             body = body.child(
@@ -724,7 +769,10 @@ const TOOLS: [(&str, &str); 23] = [
         "start_command",
         "Starts a long-running or interactive command.",
     ),
-    ("read_command", "Reads a started command's new output."),
+    (
+        "read_command",
+        "Reads a started command's new output and desktop interventions.",
+    ),
     ("write_command", "Sends input to a started command."),
     ("stop_command", "Stops a started command."),
     ("list_terminals", "Lists open terminal tabs."),
@@ -861,22 +909,22 @@ impl McpView {
 
     fn configure(
         &mut self,
-        change: impl FnOnce(&mut McpSettings),
+        change: impl FnOnce(&mut McpSettings) + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(status) = &self.status else {
+        if self.saving || self.status.is_none() {
             return;
-        };
-        let mut settings = status.settings;
-        change(&mut settings);
+        }
         let app = self.store.read(cx).app();
-        self.apply(crate::mcp::mcp_configure(app, settings), window, cx);
+        self.apply(crate::mcp::update_settings(app, change), window, cx);
     }
 
     fn apply_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.port.read(cx).value().trim().parse::<u16>() {
-            Ok(port) if port > 0 => self.configure(|settings| settings.port = port, window, cx),
+            Ok(port) if port > 0 => {
+                self.configure(move |settings| settings.port = port, window, cx)
+            }
             _ => {
                 self.error = Some(t("Port must be between 1 and 65535"));
                 cx.notify();
@@ -915,6 +963,7 @@ impl McpView {
         let saving = self.saving;
         let settings = self.status.as_ref().map(|status| status.settings);
         let allow_local = settings.is_some_and(|settings| settings.allow_local_terminal);
+        let observation_enabled = settings.unwrap_or_default().observation_enabled;
         let port_changed = settings
             .is_some_and(|settings| self.port.read(cx).value().trim() != settings.port.to_string());
         let running = self.status.as_ref().and_then(|status| {
@@ -977,7 +1026,7 @@ impl McpView {
                                 .on_click(cx.listener(|this, checked: &bool, window, cx| {
                                     let checked = *checked;
                                     this.configure(
-                                        |settings| settings.allow_local_terminal = checked,
+                                        move |settings| settings.allow_local_terminal = checked,
                                         window,
                                         cx,
                                     );
@@ -1067,6 +1116,34 @@ impl McpView {
                 ))
                 .child(row("Token".into(), token_row.into_any_element()));
         }
+
+        let rows = rows.child(row(
+            t("Observation mode"),
+            h_flex()
+                .gap_3()
+                .child(
+                    Switch::new("observation-enabled")
+                        .checked(observation_enabled)
+                        .color(theme::AMBER)
+                        .disabled(saving || settings.is_none())
+                        .tooltip(t("Observation mode"))
+                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                            let checked = *checked;
+                            this.configure(
+                                move |settings| settings.observation_enabled = checked,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::STENCIL_MUTE)
+                        .child(t("Show MCP SSH commands and output in real time")),
+                )
+                .into_any_element(),
+        ));
 
         let mut body = v_flex().gap_6().child(rows).children(
             self.error

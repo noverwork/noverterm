@@ -1,6 +1,8 @@
 //! Lays the terminal grid out as background quads and shaped text runs.
 
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::index::Point as GridPoint;
+use alacritty_terminal::selection::SelectionRange;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use gpui_kit::*;
@@ -8,7 +10,11 @@ use gpui_kit::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{GridSize, TerminalEvent, TerminalView, IMAGE_URI, PADDING};
+use crate::runtime::ssh::observation::{PtyFrame, PTY_COLS, PTY_ROWS};
+
+use super::{
+    terminal_font, GridSize, TerminalConfig, TerminalEvent, TerminalView, IMAGE_URI, PADDING,
+};
 
 const ANSI: [u32; 16] = [
     0x1f2937, 0xef4444, 0x22c55e, 0xeab308, 0x3b82f6, 0xa855f7, 0x06b6d4, 0xe5e5e5, 0x404040,
@@ -162,18 +168,13 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Frame {
-        let font = self.font();
+        let font = terminal_font(&self.config);
         let font_size = px(self.config.font_size);
-        let text_system = window.text_system().clone();
-        let font_id = text_system.resolve_font(&font);
-        let cell_width = text_system
-            .advance(font_id, font_size, 'm')
-            .map(|advance| advance.width)
-            .unwrap_or(font_size * 0.6);
-        let line_height = (text_system.ascent(font_id, font_size)
-            + text_system.descent(font_id, font_size).abs())
-        .ceil();
-        self.cell = size(cell_width, line_height);
+        self.cell = cell_size(&font, font_size, window);
+        let Size {
+            width: cell_width,
+            height: line_height,
+        } = self.cell;
         self.bounds = bounds;
 
         let cols = (f32::from(bounds.size.width - PADDING * 2.) / f32::from(cell_width)) as usize;
@@ -192,9 +193,7 @@ impl TerminalView {
 
         let focused = self.focus.is_focused(window) && window.is_window_active();
         let content = self.term.renderable_content();
-        let colors = content.colors;
         let display_offset = content.display_offset as i32;
-        let cursor_point = content.cursor.point;
         let blinking = self.term.cursor_style().blinking;
         let cursor_shape = match content.cursor.shape {
             CursorShape::Hidden => None,
@@ -203,6 +202,111 @@ impl TerminalView {
             shape if focused => Some(shape),
             _ => Some(CursorShape::HollowBlock),
         };
+        GridPaint {
+            bounds,
+            cell: self.cell,
+            font,
+            font_size,
+            display_offset,
+            cursor_point: content.cursor.point,
+            cursor_shape,
+            colors: content.colors,
+            selection: content.selection,
+            terminal: Some(self),
+        }
+        .frame(
+            content.display_iter.map(|cell| (cell.point, cell.cell)),
+            window,
+        )
+    }
+}
+
+fn cell_size(font: &Font, font_size: Pixels, window: &Window) -> Size<Pixels> {
+    let text_system = window.text_system();
+    let font_id = text_system.resolve_font(font);
+    let width = text_system
+        .advance(font_id, font_size, 'm')
+        .map(|advance| advance.width)
+        .unwrap_or(font_size * 0.6);
+    let height = (text_system.ascent(font_id, font_size)
+        + text_system.descent(font_id, font_size).abs())
+    .ceil();
+    size(width, height)
+}
+
+pub(in crate::ui) fn observed_terminal(
+    frame: Arc<PtyFrame>,
+    config: &TerminalConfig,
+    window: &Window,
+) -> impl IntoElement {
+    let font = terminal_font(config);
+    let font_size = px(config.font_size);
+    let cell = cell_size(&font, font_size, window);
+    let width = cell.width * PTY_COLS as f32 + PADDING * 2.;
+    let height = cell.height * PTY_ROWS as f32 + PADDING * 2.;
+    canvas(
+        move |bounds, window, _| {
+            GridPaint {
+                bounds,
+                cell,
+                font: font.clone(),
+                font_size,
+                display_offset: 0,
+                cursor_point: frame.cursor.point,
+                cursor_shape: (frame.cursor.shape != CursorShape::Hidden)
+                    .then_some(frame.cursor.shape),
+                colors: &frame.colors,
+                selection: None,
+                terminal: None,
+            }
+            .frame(
+                frame.cells.iter().map(|(point, cell)| (*point, cell)),
+                window,
+            )
+        },
+        |_, frame, window, cx| frame.paint(window, cx),
+    )
+    .w(width)
+    .h(height)
+    .flex_shrink_0()
+}
+
+struct GridPaint<'a> {
+    bounds: Bounds<Pixels>,
+    cell: Size<Pixels>,
+    font: Font,
+    font_size: Pixels,
+    display_offset: i32,
+    cursor_point: GridPoint,
+    cursor_shape: Option<CursorShape>,
+    colors: &'a Colors,
+    selection: Option<SelectionRange>,
+    terminal: Option<&'a TerminalView>,
+}
+
+impl<'a> GridPaint<'a> {
+    fn frame(
+        self,
+        cells: impl IntoIterator<Item = (GridPoint, &'a Cell)>,
+        window: &Window,
+    ) -> Frame {
+        let Self {
+            bounds,
+            cell:
+                Size {
+                    width: cell_width,
+                    height: line_height,
+                },
+            font,
+            font_size,
+            display_offset,
+            cursor_point,
+            cursor_shape,
+            colors,
+            selection,
+            terminal,
+        } = self;
+        let text_system = window.text_system();
         let cursor_color = hsla(resolve(Color::Named(NamedColor::Cursor), colors));
         let default_background = resolve(Color::Named(NamedColor::Background), colors);
         let origin = point(bounds.origin.x + PADDING, bounds.origin.y + PADDING);
@@ -254,9 +358,9 @@ impl TerminalView {
             runs.push((cell_origin(row, column), line));
         };
 
-        for cell in content.display_iter {
-            let row = cell.point.line.0 + display_offset;
-            let column = cell.point.column.0;
+        for (point, cell) in cells {
+            let row = point.line.0 + display_offset;
+            let column = point.column.0;
             let flags = cell.flags;
             if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
@@ -293,15 +397,12 @@ impl TerminalView {
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut foreground, &mut background);
             }
-            let selected = content
-                .selection
-                .is_some_and(|selection| selection.contains(cell.point));
-            let matched = self
-                .search_match
-                .as_ref()
-                .is_some_and(|found| found.contains(&cell.point));
+            let selected = selection.is_some_and(|selection| selection.contains(point));
+            let matched = terminal
+                .and_then(|terminal| terminal.search_match.as_ref())
+                .is_some_and(|found| found.contains(&point));
             let block_cursor =
-                cell.point == cursor_point && matches!(cursor_shape, Some(CursorShape::Block));
+                point == cursor_point && matches!(cursor_shape, Some(CursorShape::Block));
             let mut foreground = hsla(foreground);
             let mut fill_color = (background != default_background).then(|| hsla(background));
             if matched {
@@ -336,10 +437,9 @@ impl TerminalView {
                 }
             }
 
-            let linked = self
-                .hovered_link
-                .as_ref()
-                .is_some_and(|(_, range)| range.contains(&cell.point));
+            let linked = terminal
+                .and_then(|terminal| terminal.hovered_link.as_ref())
+                .is_some_and(|(_, range)| range.contains(&point));
             let underline = if linked {
                 Some((foreground, false))
             } else if flags.intersects(Flags::ALL_UNDERLINES) {
@@ -407,7 +507,7 @@ impl TerminalView {
         };
 
         // Text the input method is composing sits on top of the cursor.
-        if let Some(marked) = self.marked_text.clone() {
+        if let Some(marked) = terminal.and_then(|terminal| terminal.marked_text.clone()) {
             let run = TextRun {
                 len: marked.len(),
                 font: font.clone(),
@@ -431,7 +531,7 @@ impl TerminalView {
         let images = image_anchors
             .into_iter()
             .filter_map(|(id, (top, column))| {
-                let placed = self.images.get(&id)?;
+                let placed = terminal?.images.get(&id)?;
                 let origin = cell_origin(top, column);
                 Some((
                     Bounds::new(

@@ -34,6 +34,7 @@ use crate::runtime::port_forward::{
     PortForwardAuth, PortForwardCreateInput, PortForwardManager, PortForwardStatus,
 };
 use crate::runtime::sftp::{FileType, SftpError};
+use crate::runtime::ssh::observation::{ObservationLog, ObservedHost, Observing};
 use crate::runtime::ssh::{
     auth_method, exec_command, open_sftp, spawn_command, transfer, AuthMethod, BackgroundCommand,
     ExecOutput, ExecTarget, RemoteSftp, SshHopInput,
@@ -73,6 +74,8 @@ const FORWARD_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct McpState {
+    pub(crate) observations: ObservationLog,
+    settings_update: Mutex<()>,
     server: Mutex<Option<RunningServer>>,
     pending: StdMutex<HashMap<String, oneshot::Sender<McpDecision>>>,
     /// Commands started with `start_command`, by id.
@@ -105,6 +108,12 @@ pub struct McpSettings {
     /// Let MCP clients read local terminal tabs without asking.
     #[serde(default)]
     pub allow_local_terminal: bool,
+    #[serde(default = "observation_enabled_by_default")]
+    pub observation_enabled: bool,
+}
+
+fn observation_enabled_by_default() -> bool {
+    true
 }
 
 impl Default for McpSettings {
@@ -112,6 +121,7 @@ impl Default for McpSettings {
         Self {
             port: DEFAULT_PORT,
             allow_local_terminal: false,
+            observation_enabled: observation_enabled_by_default(),
         }
     }
 }
@@ -189,10 +199,22 @@ pub async fn mcp_status(app: AppHandle) -> Result<McpStatus, String> {
 }
 
 pub async fn mcp_configure(app: AppHandle, settings: McpSettings) -> Result<McpStatus, String> {
+    update_settings(app, |current| *current = settings).await
+}
+
+pub(crate) async fn update_settings(
+    app: AppHandle,
+    change: impl FnOnce(&mut McpSettings) + Send,
+) -> Result<McpStatus, String> {
+    let state = app.state::<McpState>();
+    let _update = state.settings_update.lock().await;
     let previous = load_settings(&app).await?;
+    let mut settings = previous;
+    change(&mut settings);
     save_settings(&app, settings).await?;
+    state.observations.set_enabled(settings.observation_enabled);
     // A toggle alone must not drop the clients connected to the running server.
-    let running = app.state::<McpState>().server.lock().await.is_some();
+    let running = state.server.lock().await.is_some();
     let error = if running && previous.port == settings.port {
         None
     } else {
@@ -228,6 +250,8 @@ async fn save_settings(app: &AppHandle, settings: McpSettings) -> Result<(), Str
 
 /// Replaces the token and restarts the server; clients set up with the old one stop working.
 pub async fn mcp_regenerate_token(app: AppHandle) -> Result<McpStatus, String> {
+    let state = app.state::<McpState>();
+    let _update = state.settings_update.lock().await;
     crate::store::settings::delete_setting(TOKEN_SETTING.to_string(), app.state()).await?;
     let error = apply(&app, load_settings(&app).await?).await.err();
     status(&app, error).await
@@ -282,6 +306,20 @@ pub fn mcp_stop_command(app: AppHandle, id: String) -> Result<(), String> {
     stop_command(&app, &id).map(|_| ())
 }
 
+pub(crate) async fn mcp_interrupt_command(app: AppHandle, id: String) -> Result<(), String> {
+    let control = app.state::<McpState>().observations.control(&id)?;
+    control.interrupt().await
+}
+
+pub(crate) async fn mcp_send_command_input(
+    app: AppHandle,
+    id: String,
+    line: String,
+) -> Result<(), String> {
+    let control = app.state::<McpState>().observations.control(&id)?;
+    control.send_line(line).await
+}
+
 /// Tells the UI that `McpSessions` changed.
 fn notify_changed(app: &AppHandle) {
     let _ = app.emit("mcp_changed", ());
@@ -290,6 +328,8 @@ fn notify_changed(app: &AppHandle) {
 /// Starts the server at launch. It listens on loopback only and every
 /// request needs the bearer token, so it always runs.
 pub async fn start(app: AppHandle) {
+    let state = app.state::<McpState>();
+    let _update = state.settings_update.lock().await;
     let settings = match load_settings(&app).await {
         Ok(settings) => settings,
         Err(error) => {
@@ -297,6 +337,7 @@ pub async fn start(app: AppHandle) {
             McpSettings::default()
         }
     };
+    state.observations.set_enabled(settings.observation_enabled);
     if let Err(error) = apply(&app, settings).await {
         warn!(error, "MCP server did not start");
     }
@@ -575,7 +616,7 @@ fn tools() -> Value {
                 "tty": { "type": "boolean", "description": "Give the command a terminal, for programs that need one such as sudo prompts (default false)." },
             }),
             &["host", "command"], false),
-        tool("read_command", "Read the output a started command printed since the last read, and whether it finished.",
+        tool("read_command", "Read the output and any desktop interventions since the last read of a started command, and whether it finished.",
             json!({
                 "id": command_id,
                 "wait_secs": { "type": "integer", "description": "Wait up to this many seconds for new output (default 5, max 60)." },
@@ -862,14 +903,37 @@ async fn run_command(
     run_timeout: Duration,
 ) -> Result<String, String> {
     let (host, target) = approved_target(app, host_ref, command).await?;
+    let observing = observe_command(app, Uuid::new_v4().to_string(), &host, command, false);
     let host_name = host.name;
     let trust_store = app.state::<SshTrustStore>().inner().clone();
-    let result = exec_command(&trust_store, target, command, run_timeout).await;
+    let result = exec_command(&trust_store, target, command, run_timeout, observing).await;
     match &result {
         Ok(output) => emit_activity(app, &host_name, command, "finished", output.exit_status),
         Err(_) => emit_activity(app, &host_name, command, "failed", None),
     }
     result.map(|output| format_output(&output))
+}
+
+fn observe_command(
+    app: &AppHandle,
+    id: String,
+    host: &SshHost,
+    command: &str,
+    tty: bool,
+) -> Observing {
+    let host = ObservedHost {
+        id: host.id.clone(),
+        name: host.name.clone(),
+        target: host_target(host),
+    };
+    let observing = app
+        .state::<McpState>()
+        .observations
+        .start(id, host, command, tty);
+    if let Some(id) = observing.id() {
+        let _ = app.emit("mcp_observation_opened", id);
+    }
+    observing
 }
 
 async fn transfer_file(
@@ -1066,19 +1130,16 @@ async fn approve(
                     let pool = app.state::<DbPool>().inner().clone();
                     set_ai_access(pool, host_id, AiAccess::Allow).await
                 }
-                Remember::LocalTerminal => match load_settings(app).await {
-                    Ok(settings) => {
-                        save_settings(
-                            app,
-                            McpSettings {
-                                allow_local_terminal: true,
-                                ..settings
-                            },
-                        )
-                        .await
+                Remember::LocalTerminal => {
+                    let _update = state.settings_update.lock().await;
+                    match load_settings(app).await {
+                        Ok(mut settings) => {
+                            settings.allow_local_terminal = true;
+                            save_settings(app, settings).await
+                        }
+                        Err(error) => Err(error),
                     }
-                    Err(error) => Err(error),
-                },
+                }
                 Remember::Nothing => Ok(()),
             };
             match saved {
@@ -1150,6 +1211,10 @@ fn format_output(output: &ExecOutput) -> String {
         Some(status) => format!("exit status: {status}\n"),
         None => "exit status: unknown\n".to_string(),
     };
+    if let Some(signal) = &output.exit_signal {
+        text.push_str(&format!("exit signal: {signal}\n"));
+    }
+    append_desktop_interventions(&mut text, 0, output.interrupts_sent);
     if !output.stdout.is_empty() {
         text.push_str(&format!("--- stdout ---\n{}\n", output.stdout.trim_end()));
     }
@@ -1160,6 +1225,19 @@ fn format_output(output: &ExecOutput) -> String {
         text.push_str("(output truncated)\n");
     }
     text
+}
+
+fn append_desktop_interventions(text: &mut String, inputs: usize, interrupts: usize) {
+    if inputs > 0 {
+        text.push_str(&format!(
+            "desktop intervention: user sent input ({inputs})\n"
+        ));
+    }
+    if interrupts > 0 {
+        text.push_str(&format!(
+            "desktop intervention: user sent an interrupt ({interrupts})\n"
+        ));
+    }
 }
 
 async fn run_command_multi(
@@ -1632,11 +1710,12 @@ async fn start_command(
     }
     let action = format!("start in background: {command}");
     let (host, target) = approved_target(app, host_ref, &action).await?;
+    let id = Uuid::new_v4().to_string();
+    let observing = observe_command(app, id.clone(), &host, command, tty);
     let trust_store = app.state::<SshTrustStore>().inner().clone();
-    let process = spawn_command(&trust_store, target, command, tty)
+    let process = spawn_command(&trust_store, target, command, tty, observing)
         .await
         .inspect_err(|_| emit_activity(app, &host.name, &action, "failed", None))?;
-    let id = Uuid::new_v4().to_string();
     state.background.lock().unwrap().insert(
         id.clone(),
         Arc::new(Background {
@@ -1667,26 +1746,33 @@ async fn read_command(app: &AppHandle, id: &str, wait: Duration) -> Result<Strin
     let entry = background(app, id)?;
     let read = entry.process.read(wait).await;
     let mut text = if read.finished {
-        app.state::<McpState>()
+        let removed = app
+            .state::<McpState>()
             .background
             .lock()
             .unwrap()
             .remove(id);
-        notify_changed(app);
-        emit_activity(
-            app,
-            &entry.host_name,
-            &entry.command,
-            "finished",
-            read.exit_status,
-        );
+        if removed.is_some() {
+            notify_changed(app);
+            emit_activity(
+                app,
+                &entry.host_name,
+                &entry.command,
+                "finished",
+                read.exit_status,
+            );
+        }
         match read.exit_status {
             Some(status) => format!("finished, exit status: {status}\n"),
-            None => "finished\n".to_string(),
+            None => match &read.exit_signal {
+                Some(signal) => format!("finished, exit signal: {signal}\n"),
+                None => "finished\n".to_string(),
+            },
         }
     } else {
         "running\n".to_string()
     };
+    append_desktop_interventions(&mut text, read.desktop_inputs, read.interrupts_sent);
     if read.dropped {
         text.push_str("(older output was dropped; read more often)\n");
     }
@@ -1718,17 +1804,15 @@ async fn write_command(
         &action,
     )
     .await?;
-    if !input.is_empty() {
-        entry.process.write(Some(input.as_bytes().to_vec()))?;
-    }
-    if close_stdin {
-        entry.process.write(None)?;
+    if !input.is_empty() || close_stdin {
+        entry
+            .process
+            .write(input.as_bytes().to_vec(), close_stdin)?;
     }
     Ok("Sent".to_string())
 }
 
 fn stop_command(app: &AppHandle, id: &str) -> Result<String, String> {
-    // Dropping the last handle stops the command.
     let entry = app
         .state::<McpState>()
         .background
@@ -1736,6 +1820,7 @@ fn stop_command(app: &AppHandle, id: &str) -> Result<String, String> {
         .unwrap()
         .remove(id);
     let entry = entry.ok_or_else(|| format!("No running command with id {id}"))?;
+    entry.process.stop();
     notify_changed(app);
     emit_activity(app, &entry.host_name, &entry.command, "stopped", None);
     Ok("Stopped".to_string())
@@ -1774,7 +1859,7 @@ async fn read_terminal(app: &AppHandle, id: &str, lines: usize) -> Result<String
 /// Plain text of raw terminal output: escape sequences dropped, and carriage
 /// returns and backspaces applied within a line.
 // ponytail: no cursor-movement emulation, so full-screen apps (vim, top) come out garbled; feed a vt100 parser if that matters.
-fn terminal_text(bytes: &[u8]) -> String {
+pub(crate) fn terminal_text(bytes: &[u8]) -> String {
     let raw = String::from_utf8_lossy(bytes);
     let mut chars = raw.chars().peekable();
     let (mut text, mut line) = (String::new(), String::new());
@@ -1949,6 +2034,54 @@ mod tests {
         assert!(find_host(&hosts, "cache").is_err());
     }
 
+    #[tokio::test]
+    async fn observation_setting_defaults_on_and_applies_at_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::store::test_pool(&directory);
+        let app = AppHandle::default();
+        app.manage(pool.clone());
+        app.manage(McpState::default());
+        crate::store::settings::set_setting(
+            shared::Setting {
+                key: SETTING_KEY.to_string(),
+                value: json!({ "port": 0, "allow_local_terminal": false }).to_string(),
+            },
+            app.state(),
+        )
+        .await
+        .unwrap();
+        start(app.clone()).await;
+        let state = app.state::<McpState>();
+        let port = state.server.lock().await.as_ref().unwrap().port;
+        let before = mcp_status(app.clone()).await.unwrap();
+        assert!(before.settings.observation_enabled);
+        assert!(McpSettings::default().observation_enabled);
+        let after = update_settings(app.clone(), |settings| settings.observation_enabled = false)
+            .await
+            .unwrap();
+        assert!(!after.settings.observation_enabled);
+        assert!(after.running);
+        assert_eq!(after.token, before.token);
+        assert_eq!(state.server.lock().await.as_ref().unwrap().port, port);
+        drop(state.server.lock().await.take());
+
+        let restarted = AppHandle::default();
+        restarted.manage(pool);
+        restarted.manage(McpState::default());
+        start(restarted.clone()).await;
+        let state = restarted.state::<McpState>();
+        let run = observe_command(
+            &restarted,
+            "after restart".into(),
+            &host("web", None),
+            "ls",
+            true,
+        );
+        assert!(run.id().is_none());
+        assert!(state.observations.runs().is_empty());
+        drop(state.server.lock().await.take());
+    }
+
     struct TestServer {
         app: AppHandle,
         url: String,
@@ -2112,6 +2245,12 @@ mod tests {
         let blocked = rpc(&server, "tools/call", call.clone()).await;
         assert!(text(&blocked).contains("blocked"), "{}", text(&blocked));
         assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert!(server
+            .app
+            .state::<McpState>()
+            .observations
+            .runs()
+            .is_empty());
 
         set_ai_access(pool(), "web".to_string(), AiAccess::Ask)
             .await
@@ -2119,6 +2258,10 @@ mod tests {
         rpc(&server, "tools/call", call.clone()).await;
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert_eq!(host_access(&server.app, "web").await, AiAccess::Allow);
+        assert!(matches!(
+            server.app.state::<McpState>().observations.runs()[0].phase(),
+            crate::runtime::ssh::observation::CommandPhase::Failed(_),
+        ));
 
         rpc(&server, "tools/call", call).await;
         assert_eq!(
@@ -2126,6 +2269,507 @@ mod tests {
             1,
             "allowed hosts are not asked again"
         );
+    }
+
+    #[tokio::test]
+    async fn observes_ssh_output_before_mcp_results_and_background_reads() {
+        use crate::runtime::ssh::observation::{
+            CommandPhase, ObservationOutput, ObservationSnapshot,
+        };
+        use russh::keys::ssh_key::rand_core::OsRng;
+        use russh::keys::{Algorithm, HashAlg, PrivateKey};
+        use russh::{server, Channel, ChannelId, Sig};
+        use tokio::sync::Notify;
+
+        struct CommandHost {
+            gate: Arc<Notify>,
+            command: Vec<u8>,
+        }
+
+        impl server::Handler for CommandHost {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _: &str,
+                _: &str,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _: Channel<server::Msg>,
+                _: &mut server::Session,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+
+            async fn pty_request(
+                &mut self,
+                id: ChannelId,
+                _: &str,
+                cols: u32,
+                rows: u32,
+                _: u32,
+                _: u32,
+                _: &[(russh::Pty, u32)],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                assert_eq!((cols, rows), (120, 40));
+                session.channel_success(id)
+            }
+
+            async fn exec_request(
+                &mut self,
+                id: ChannelId,
+                command: &[u8],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                self.command = command.to_vec();
+                session.channel_success(id)?;
+                if command == b"screen" {
+                    return session.data(id, b"\x1b[?1049h\x1b[1;1HFirst".to_vec());
+                }
+                session.data(id, b"early stdout\n".to_vec())?;
+                session.extended_data(id, 1, b"early stderr\n".to_vec())?;
+                session.data(id, b"next stdout\n".to_vec())?;
+                if command == b"quick" {
+                    session.exit_status_request(id, 0)?;
+                    session.close(id)?;
+                } else if command == b"phased" {
+                    let handle = session.handle();
+                    let gate = self.gate.clone();
+                    tokio::spawn(async move {
+                        gate.notified().await;
+                        handle.data(id, b"late stdout\n".to_vec()).await.unwrap();
+                        handle.exit_status_request(id, 3).await.unwrap();
+                        handle.close(id).await.unwrap();
+                    });
+                }
+                Ok(())
+            }
+
+            async fn data(
+                &mut self,
+                id: ChannelId,
+                data: &[u8],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                if data == b"refresh\n" {
+                    session.data(id, b"\x1b[1;1HLater".to_vec())?;
+                } else if self.command == b"screen" && data != b"silent\r" {
+                    let echo = format!("\r\nreceived {:?}\r\n", String::from_utf8_lossy(data));
+                    session.data(id, echo.into_bytes())?;
+                }
+                Ok(())
+            }
+
+            async fn signal(
+                &mut self,
+                id: ChannelId,
+                signal: Sig,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                assert!(matches!(signal, Sig::INT));
+                if self.command == b"interruptible" {
+                    session.data(id, b"foreground interrupted\n".to_vec())?;
+                    session.exit_signal_request(id, signal, false, "", "")?;
+                    session.close(id)?;
+                }
+                Ok(())
+            }
+        }
+
+        async fn snapshot_when(
+            log: &ObservationLog,
+            index: usize,
+            ready: impl Fn(&ObservationSnapshot) -> bool,
+        ) -> ObservationSnapshot {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(snapshot) = log.runs().get(index).and_then(|run| run.snapshot(None))
+                    {
+                        if ready(&snapshot) {
+                            return snapshot;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("observer update")
+        }
+
+        let app = test_server().await;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        app.app
+            .state::<SshTrustStore>()
+            .confirm(crate::trust::HostTrustConfirmation {
+                host: "127.0.0.1".to_string(),
+                port,
+                algorithm: key.public_key().algorithm().to_string(),
+                fingerprint: key.public_key().fingerprint(HashAlg::Sha256).to_string(),
+            })
+            .await
+            .unwrap();
+        insert_host(&app, "box", "127.0.0.1", i32::from(port), "fixture");
+        set_ai_access(
+            app.app.state::<DbPool>().inner().clone(),
+            "box".into(),
+            AiAccess::Allow,
+        )
+        .await
+        .unwrap();
+        let gate = Arc::new(Notify::new());
+        let gate_for_server = gate.clone();
+        let ssh = tokio::spawn(async move {
+            let config = Arc::new(server::Config {
+                keys: vec![key],
+                ..Default::default()
+            });
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                drop(
+                    server::run_stream(
+                        config.clone(),
+                        stream,
+                        CommandHost {
+                            gate: gate_for_server.clone(),
+                            command: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                );
+            }
+        });
+        let log = app.app.state::<McpState>().observations.clone();
+        let early = |snapshot: &ObservationSnapshot| {
+            matches!(
+                &snapshot.output,
+                ObservationOutput::Text { bytes, .. }
+                    if bytes == b"early stdout\nearly stderr\nnext stdout\n",
+            )
+        };
+
+        let foreground = rpc(
+            &app,
+            "tools/call",
+            json!({ "name": "run_command", "arguments": { "host": "box", "command": "phased" } }),
+        );
+        tokio::pin!(foreground);
+        tokio::select! {
+            snapshot = snapshot_when(&log, 0, early) => assert!(snapshot.phase.active()),
+            _ = &mut foreground => panic!("MCP answered before the early output was observed"),
+        }
+        gate.notify_one();
+        let reply = foreground.await;
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("--- stdout ---\nearly stdout\nnext stdout\nlate stdout\n"));
+        assert!(text.contains("--- stderr ---\nearly stderr\n"));
+        assert!(text.contains("exit status: 3"));
+        assert!(matches!(log.runs()[0].phase(), CommandPhase::Finished(3)));
+
+        let start = rpc(
+            &app,
+            "tools/call",
+            json!({ "name": "start_command", "arguments": { "host": "box", "command": "hang" } }),
+        )
+        .await;
+        let id = start["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Started. Command id: ")
+            .unwrap();
+        snapshot_when(&log, 1, early).await;
+        assert_eq!(id, log.runs()[1].id);
+        let read = rpc(
+            &app,
+            "tools/call",
+            json!({ "name": "read_command", "arguments": { "id": id, "wait_secs": 0 } }),
+        )
+        .await;
+        let text = read["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("early stdout") && text.contains("early stderr"));
+        assert!(early(&log.runs()[1].snapshot(None).unwrap()));
+        let written = rpc(&app, "tools/call", json!({ "name": "write_command", "arguments": { "id": id, "input": "hello", "close_stdin": true } })).await;
+        assert_eq!(written["result"]["isError"], false);
+        let input = snapshot_when(&log, 1, |s| s.stdin_writes == 1 && s.stdin_closed).await;
+        assert!(early(&input));
+        let text_id = id;
+        assert!(
+            mcp_send_command_input(app.app.clone(), text_id.into(), "late input".into())
+                .await
+                .is_err()
+        );
+
+        let timed_out = rpc(&app, "tools/call", json!({ "name": "run_command", "arguments": { "host": "box", "command": "hang", "timeout_secs": 1 } })).await;
+        assert_eq!(timed_out["result"]["isError"], true);
+        let snapshot = log.runs()[2].snapshot(None).unwrap();
+        assert!(matches!(snapshot.phase, CommandPhase::TimedOut(_)) && early(&snapshot));
+
+        let screen = rpc(&app, "tools/call", json!({ "name": "start_command", "arguments": { "host": "box", "command": "screen", "tty": true } })).await;
+        let id = screen["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Started. Command id: ")
+            .unwrap();
+        let frame_starts_with = |text: &'static str| {
+            move |snapshot: &ObservationSnapshot| {
+                matches!(
+                    &snapshot.output, ObservationOutput::Pty(frame)
+                        if frame.cells.iter().take(5).map(|(_, cell)| cell.c).eq(text.chars()),
+                )
+            }
+        };
+        snapshot_when(&log, 3, frame_starts_with("First")).await;
+        rpc(
+            &app,
+            "tools/call",
+            json!({ "name": "write_command", "arguments": { "id": id, "input": "refresh\n" } }),
+        )
+        .await;
+        snapshot_when(&log, 3, frame_starts_with("Later")).await;
+
+        let foreground_index = log.runs().len();
+        let foreground = rpc(
+            &app,
+            "tools/call",
+            json!({ "name": "run_command", "arguments": { "host": "box", "command": "interruptible" } }),
+        );
+        tokio::pin!(foreground);
+        tokio::select! {
+            snapshot = snapshot_when(&log, foreground_index, |s| s.can_interrupt) => assert!(!snapshot.can_send_input),
+            _ = &mut foreground => panic!("Foreground command ended before testing interrupt"),
+        }
+        let foreground_id = log.runs()[foreground_index].id.clone();
+        assert!(
+            mcp_send_command_input(app.app.clone(), foreground_id.clone(), "input".into())
+                .await
+                .is_err()
+        );
+        rpc(
+            &app,
+            "tools/call",
+            json!({ "name": "write_command", "arguments": { "id": id, "input": "agent-one\n" } }),
+        )
+        .await;
+        mcp_send_command_input(app.app.clone(), id.into(), "operator".into())
+            .await
+            .unwrap();
+        rpc(
+            &app,
+            "tools/call",
+            json!({ "name": "write_command", "arguments": { "id": id, "input": "agent-two\n" } }),
+        )
+        .await;
+        mcp_interrupt_command(app.app.clone(), id.into())
+            .await
+            .unwrap();
+        snapshot_when(&log, 3, |s| matches!(&s.output, ObservationOutput::Pty(frame) if frame.text().contains(r#"received "\u{3}""#) && frame.text().contains(r#"received "agent-two\n""#))).await;
+        assert_eq!(
+            log.runs()[foreground_index]
+                .snapshot(None)
+                .unwrap()
+                .interrupts_sent,
+            0
+        );
+        let read = rpc(
+            &app,
+            "tools/call",
+            json!({ "name": "read_command", "arguments": { "id": id, "wait_secs": 0 } }),
+        )
+        .await;
+        let text = read["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("running\ndesktop intervention: user sent input (1)\ndesktop intervention: user sent an interrupt (1)\n"), "{text}");
+        let first = text.find(r#"received "agent-one\n""#).unwrap();
+        let manual = text.find(r#"received "operator\r""#).unwrap();
+        let last = text.find(r#"received "agent-two\n""#).unwrap();
+        assert!(first < manual && manual < last, "{text}");
+        let again = rpc(
+            &app,
+            "tools/call",
+            json!({ "name": "read_command", "arguments": { "id": id, "wait_secs": 0 } }),
+        )
+        .await;
+        assert_eq!(
+            again["result"]["content"][0]["text"].as_str(),
+            Some("running\n")
+        );
+
+        let waiting = rpc(
+            &app,
+            "tools/call",
+            json!({ "name": "read_command", "arguments": { "id": id, "wait_secs": 5 } }),
+        );
+        tokio::pin!(waiting);
+        tokio::select! {
+            _ = &mut waiting => panic!("The read should wait for new output or an intervention"),
+            _ = tokio::time::sleep(Duration::from_millis(30)) => (),
+        }
+        mcp_send_command_input(app.app.clone(), id.into(), "silent".into())
+            .await
+            .unwrap();
+        let silent = timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("intervention wakes the read");
+        assert_eq!(
+            silent["result"]["content"][0]["text"].as_str(),
+            Some("running\ndesktop intervention: user sent input (1)\n")
+        );
+
+        mcp_interrupt_command(app.app.clone(), foreground_id.clone())
+            .await
+            .unwrap();
+        let reply = foreground.await;
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("exit signal: INT") && text.contains("user sent an interrupt"),
+            "{text}"
+        );
+        assert!(
+            matches!(log.runs()[foreground_index].phase(), CommandPhase::Signaled(signal) if signal == "INT")
+        );
+        assert!(mcp_interrupt_command(app.app.clone(), foreground_id)
+            .await
+            .is_err());
+
+        rpc(&app, "tools/call", json!({ "name": "write_command", "arguments": { "id": id, "input": "", "close_stdin": true } })).await;
+        snapshot_when(&log, 3, |s| {
+            s.stdin_closed && !s.can_send_input && s.can_interrupt
+        })
+        .await;
+        mcp_interrupt_command(app.app.clone(), id.into())
+            .await
+            .unwrap();
+        assert!(log.runs()[3].phase().active());
+
+        let text = log.runs()[1].snapshot(None).unwrap();
+        assert!(text.phase.active() && early(&text));
+        rpc(
+            &app,
+            "tools/call",
+            json!({ "name": "stop_command", "arguments": { "id": text_id } }),
+        )
+        .await;
+        snapshot_when(&log, 1, |s| matches!(s.phase, CommandPhase::Stopped)).await;
+        rpc(
+            &app,
+            "tools/call",
+            json!({ "name": "stop_command", "arguments": { "id": id } }),
+        )
+        .await;
+
+        insert_host(&app, "other", "127.0.0.1", i32::from(port), "fixture");
+        set_ai_access(
+            app.app.state::<DbPool>().inner().clone(),
+            "other".into(),
+            AiAccess::Allow,
+        )
+        .await
+        .unwrap();
+        let first_multi = log.runs().len();
+        rpc(&app, "tools/call", json!({ "name": "run_command_multi", "arguments": { "hosts": ["BOX", "other"], "command": "quick" } })).await;
+        let runs = log.runs();
+        let hosts: HashSet<_> = runs[first_multi..]
+            .iter()
+            .map(|run| run.host.id.as_str())
+            .collect();
+        assert_eq!(hosts, HashSet::from(["box", "other"]));
+        assert!(runs[first_multi..]
+            .iter()
+            .all(|run| matches!(run.phase(), CommandPhase::Finished(0))));
+
+        crate::store::snippets::snippet_create(
+            shared::SnippetWriteRequest {
+                host_id: Some("other".into()),
+                title: "demo".into(),
+                body: "quick".into(),
+                pin_icon: None,
+                pin_color: None,
+            },
+            app.app.state(),
+        )
+        .await
+        .unwrap();
+        rpc(
+            &app,
+            "tools/call",
+            json!({ "name": "run_snippet", "arguments": { "snippet": "demo" } }),
+        )
+        .await;
+        let run = log.runs().pop().unwrap();
+        assert_eq!(
+            (run.host.id.as_str(), run.command.as_str()),
+            ("other", "quick")
+        );
+        assert!(matches!(run.phase(), CommandPhase::Finished(0)));
+
+        let start_screen = || async {
+            start_command(&app.app, "box", "screen", true)
+                .await
+                .unwrap()
+                .strip_prefix("Started. Command id: ")
+                .unwrap()
+                .to_string()
+        };
+        let observed = start_screen().await;
+        let index = log.runs().len() - 1;
+        snapshot_when(&log, index, frame_starts_with("First")).await;
+        let previous = log.runs()[index].clone();
+        log.set_enabled(false);
+        assert!(log.runs().is_empty());
+        let saved = previous.snapshot(None).unwrap();
+        assert!(matches!(saved.output, ObservationOutput::Text { bytes, .. } if bytes.is_empty()));
+        assert!(!saved.can_send_input && !saved.can_interrupt);
+        let unobserved = start_screen().await;
+
+        for id in [&observed, &unobserved] {
+            assert!(mcp_interrupt_command(app.app.clone(), id.clone())
+                .await
+                .is_err());
+            assert!(
+                mcp_send_command_input(app.app.clone(), id.clone(), "desktop".into())
+                    .await
+                    .is_err()
+            );
+            write_command(&app.app, id, "agent continues\n", true)
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let output = read_command(&app.app, id, Duration::from_millis(200))
+                        .await
+                        .unwrap();
+                    if output.contains(r#"received "agent continues\n""#) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("agent input reaches the existing SSH channel");
+            assert!(log.runs().is_empty());
+        }
+        let result = run_command(&app.app, "box", "quick", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(result.contains("exit status: 0") && result.contains("early stdout"));
+        assert!(log.runs().is_empty());
+
+        log.set_enabled(true);
+        stop_command(&app.app, &observed).unwrap();
+        stop_command(&app.app, &unobserved).unwrap();
+        assert!(log.runs().is_empty());
+        let next = start_screen().await;
+        snapshot_when(&log, 0, frame_starts_with("First")).await;
+        assert_eq!(log.runs()[0].id, next);
+        stop_command(&app.app, &next).unwrap();
+        ssh.abort();
     }
 
     #[tokio::test]

@@ -228,7 +228,9 @@ impl Render for Assistant {
         // The panel belongs to one terminal and hides with it.
         let Some(target) = self.target.as_ref().filter(|target| {
             store.route == Route::Terminal
-                && store.active_session.as_deref() == Some(target.session_id.as_str())
+                && store
+                    .active()
+                    .is_some_and(|session| session.id == target.session_id)
         }) else {
             return div().into_any_element();
         };

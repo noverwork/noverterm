@@ -9,8 +9,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use shared::SnippetRecord;
 
+use crate::runtime::ssh::observation::ObservedHost;
 use crate::ui::i18n::{t, tf};
 use crate::ui::icons::{lucide, pin_color, pin_icon};
+use crate::ui::mcp_observer::{observer_status, McpObserverView};
 use crate::ui::stencil::{session_stencil, Stencil};
 use crate::ui::store::{store, Route, Session, SessionStatus, Store};
 use crate::ui::terminal::SessionKind;
@@ -109,6 +111,8 @@ pub struct Shell {
     overlays: views::Overlays,
     /// The tab the terminal last had focus for.
     focused_session: Option<String>,
+    observer_focus: FocusHandle,
+    observer: Option<(String, Entity<McpObserverView>)>,
     /// The form shown in the drawer.
     form: Option<Route>,
     _subscriptions: Vec<Subscription>,
@@ -129,6 +133,8 @@ impl Shell {
             previous: None,
             sftp: None,
             focused_session: None,
+            observer_focus: cx.focus_handle(),
+            observer: None,
             form: None,
             _subscriptions: vec![changes],
         }
@@ -174,6 +180,16 @@ impl Shell {
     /// Hands the keyboard to the terminal when its tab comes to the front.
     fn focus_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
+        if store.route == Route::Terminal {
+            if let Some(id) = &store.active_observer {
+                let key = format!("mcp:{id}");
+                if self.focused_session.as_deref() != Some(&key) {
+                    self.focused_session = Some(key);
+                    self.observer_focus.focus(window, cx);
+                }
+                return;
+            }
+        }
         let shown = (store.route == Route::Terminal)
             .then(|| store.active())
             .flatten()
@@ -216,21 +232,35 @@ impl Shell {
         self.store.update(cx, |store, cx| {
             if let Some(id) = store.sessions.get(index).map(|session| session.id.clone()) {
                 store.activate_session(&id, cx);
+            } else if let Some(host) = index
+                .checked_sub(store.sessions.len())
+                .and_then(|index| store.observer_tabs.get(index))
+                .cloned()
+            {
+                store.open_observer(&host.id, cx);
             }
         });
     }
 
     fn cycle_tab(&mut self, offset: isize, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        let count = store.sessions.len() as isize;
+        let count = (store.sessions.len() + store.observer_tabs.len()) as isize;
         if count == 0 {
             return;
         }
-        let current = store
-            .active_session
-            .as_deref()
-            .and_then(|id| store.sessions.iter().position(|session| session.id == id))
-            .unwrap_or(0) as isize;
+        let current = if let Some(id) = &store.active_observer {
+            store
+                .observer_tabs
+                .iter()
+                .position(|host| &host.id == id)
+                .map(|index| index + store.sessions.len())
+        } else {
+            store
+                .active_session
+                .as_deref()
+                .and_then(|id| store.sessions.iter().position(|session| session.id == id))
+        }
+        .unwrap_or(0) as isize;
         self.select_tab(((current + offset + count) % count) as usize, cx);
     }
 
@@ -550,6 +580,7 @@ impl Shell {
         let store = self.store.read(cx);
         let count = store.sessions.len();
         let active = store.route == Route::Terminal
+            && store.active_observer.is_none()
             && store.active_session.as_deref() == Some(session.id.as_str());
         let id = session.id.clone();
         let name: SharedString = session.name.clone().into();
@@ -603,6 +634,7 @@ impl Shell {
             .bg(fill)
             .text_color(text)
             .text_size(px(11.))
+            .when(store.route != Route::Terminal, |tab| tab.opacity(0.45))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.store
@@ -707,6 +739,79 @@ impl Shell {
             })
     }
 
+    fn render_observer_tab(
+        &self,
+        host: &ObservedHost,
+        busy: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let store = self.store.read(cx);
+        let active = store.route == Route::Terminal
+            && store.active_observer.as_deref() == Some(host.id.as_str());
+        let host = host.clone();
+        let close = host.id.clone();
+        let label: SharedString = host.name.to_uppercase().into();
+        let group: SharedString = format!("observer-tab-{}", host.id).into();
+        let status = observer_status(busy);
+        let title = format!("{} · {}", label, status);
+        h_flex()
+            .id(group)
+            .h_7()
+            .min_w(px(176.))
+            .max_w(px(240.))
+            .flex_1()
+            .flex_basis(px(0.))
+            .gap_2()
+            .px_2p5()
+            .rounded(theme::RADIUS)
+            .border_1()
+            .border_color(if busy {
+                theme::AMBER
+            } else if active {
+                theme::STENCIL
+            } else {
+                theme::hairline()
+            })
+            .bg(if active {
+                theme::RIB_HOVER
+            } else {
+                theme::RAIL
+            })
+            .text_color(theme::STENCIL)
+            .text_size(px(11.))
+            .cursor_pointer()
+            .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.store
+                    .update(cx, |store, cx| store.open_observer(&host.id, cx));
+            }))
+            .child(div().min_w_0().flex_1().truncate().child(label))
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .text_color(if busy {
+                        theme::AMBER_TEXT
+                    } else {
+                        theme::STENCIL_MUTE
+                    })
+                    .when(busy, |label| label.child(div().size_1p5().bg(theme::AMBER)))
+                    .child(status),
+            )
+            .child(
+                Button::new(SharedString::from(format!("close-observer-{close}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(lucide("x"))
+                    .tooltip(t("Close tab"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.store
+                            .update(cx, |store, cx| store.close_observer(&close, cx));
+                    })),
+            )
+    }
+
     fn render_tab_rib(&self, cx: &Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let page_chip = match &store.route {
@@ -722,7 +827,7 @@ impl Shell {
             Route::Terminal => None,
         };
         let local_ai = views::local_terminal_ai_allowed(cx);
-        let tabs: Vec<AnyElement> = store
+        let mut tabs: Vec<AnyElement> = store
             .sessions
             .iter()
             .enumerate()
@@ -740,6 +845,17 @@ impl Shell {
                     .into_any_element()
             })
             .collect();
+        let busy: std::collections::HashSet<_> = store
+            .observations
+            .runs()
+            .into_iter()
+            .filter(|run| run.phase().active())
+            .map(|run| run.host.id.clone())
+            .collect();
+        tabs.extend(store.observer_tabs.iter().map(|host| {
+            self.render_observer_tab(host, busy.contains(&host.id), cx)
+                .into_any_element()
+        }));
 
         h_flex()
             .h_9()
@@ -780,8 +896,6 @@ impl Shell {
                     .gap_1()
                     .px_1p5()
                     .overflow_x_scroll()
-                    // Tabs recede while another page is in front.
-                    .when(store.route != Route::Terminal, |tabs| tabs.opacity(0.45))
                     .children(tabs),
             )
     }
@@ -1139,7 +1253,7 @@ impl Shell {
             .iter()
             .filter(|session| session.status.is_held())
             .count();
-        let count = store.sessions.len().to_string();
+        let count = (store.sessions.len() + store.observer_tabs.len()).to_string();
         let mut counts = tf("{count} open", &[("count", &count)]).to_string();
         if held > 0 {
             let held = held.to_string();
@@ -1161,6 +1275,11 @@ impl Shell {
             )
         });
 
+        let observer = store
+            .active_observer
+            .as_deref()
+            .filter(|_| store.route == Route::Terminal)
+            .and_then(|id| store.observer_tabs.iter().find(|host| host.id == id));
         h_flex()
             .h_6()
             .flex_shrink_0()
@@ -1187,7 +1306,15 @@ impl Shell {
                             .when(status.is_held(), |label| label.text_color(theme::RED_TEXT))
                             .child(status.label()),
                     ),
-                None => footer.child(t("No session selected")),
+                None => match observer {
+                    Some(host) => footer.child(
+                        div()
+                            .truncate()
+                            .text_color(theme::STENCIL)
+                            .child(format!("{}·MCP", host.name).to_uppercase()),
+                    ),
+                    None => footer.child(t("No session selected")),
+                },
             })
             .child(div().flex_1())
             .child(self.overlays.status_line())
@@ -1296,7 +1423,27 @@ impl Render for Shell {
                 .into_any_element();
         }
 
-        let content = if route == Route::Terminal {
+        let observer = self
+            .store
+            .read(cx)
+            .active_observer
+            .clone()
+            .filter(|_| route == Route::Terminal);
+        if self.observer.as_ref().map(|(id, _)| id) != observer.as_ref() {
+            self.observer = observer.map(|id| {
+                let view = cx.new(|cx| McpObserverView::new(id.clone(), cx));
+                (id, view)
+            });
+        }
+        let content = if let Some((_, observer)) = &self.observer {
+            div()
+                .size_full()
+                .min_h_0()
+                .min_w_0()
+                .track_focus(&self.observer_focus)
+                .child(observer.clone())
+                .into_any_element()
+        } else if route == Route::Terminal {
             self.render_terminal_area(cx)
         } else {
             self.page(&route, window, cx).into_any_element()
@@ -1317,7 +1464,13 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
                 this.store.update(cx, |store, cx| {
-                    if let Some(active) = store.active_session.clone() {
+                    if let Some(active) = store
+                        .active_observer
+                        .clone()
+                        .filter(|_| store.route == Route::Terminal)
+                    {
+                        store.close_observer(&active, cx);
+                    } else if let Some(active) = store.active_session.clone() {
                         store.close_sessions(&[active], cx);
                     }
                 });
