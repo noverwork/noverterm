@@ -12,7 +12,9 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use crate::app::AppHandle;
 use crate::connect::DirectSshConnectInput;
+use crate::mcp::McpState;
 use crate::runtime::local::LocalSessionManager;
+use crate::runtime::ssh::observation::{ObservationLog, ObservedHost};
 use crate::runtime::ssh::{SshConnectResponse, SshHopInput, SshSessionManager};
 use crate::runtime::terminal_output::{Channel, TerminalOutput};
 use crate::trust::{HostTrustConfirmation, HostTrustMismatch, HostTrustPrompt};
@@ -27,7 +29,7 @@ const MAX_JUMP_HOPS: usize = 5;
 const FRAME_HEADER: usize = 37;
 
 /// Backend events the UI listens for.
-const BACKEND_EVENTS: [&str; 11] = [
+const BACKEND_EVENTS: [&str; 12] = [
     "ssh_port_forward",
     "port_forward_status",
     "link_status",
@@ -35,6 +37,7 @@ const BACKEND_EVENTS: [&str; 11] = [
     "mcp_approval_request",
     "mcp_approval_expired",
     "mcp_activity",
+    "mcp_observation_opened",
     "ai_access_changed",
     "sftp://progress",
     "sftp://complete",
@@ -145,6 +148,9 @@ pub struct Store {
     /// Open tabs, in tab order.
     pub sessions: Vec<Session>,
     pub active_session: Option<String>,
+    pub observer_tabs: Vec<ObservedHost>,
+    pub active_observer: Option<String>,
+    pub observations: ObservationLog,
     pub trust_confirming: bool,
     pub trust_error: Option<String>,
     /// Grid size of the terminal on screen; new sessions start at it.
@@ -203,6 +209,11 @@ impl Store {
                     if name == "ai_access_changed" {
                         this.refresh(cx);
                     }
+                    if name == "mcp_observation_opened" {
+                        if let Ok(host) = serde_json::from_str(&payload) {
+                            this.open_observer(host, false, cx);
+                        }
+                    }
                     cx.emit(StoreEvent::Backend(name, payload));
                 });
                 if alive.is_err() {
@@ -210,6 +221,22 @@ impl Store {
                 }
             }
         });
+        let observations = app.state::<McpState>().observations.clone();
+        let mut changes = observations.subscribe();
+        let observation_updates = cx.spawn(async move |this, cx| {
+            while changes.changed().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut seen_hosts = HashSet::new();
+        let observer_tabs = observations
+            .runs()
+            .into_iter()
+            .filter(|run| seen_hosts.insert(run.host.id.clone()))
+            .map(|run| run.host.clone())
+            .collect();
 
         let mut store = Self {
             app,
@@ -226,13 +253,16 @@ impl Store {
             settings: Vec::new(),
             sessions: Vec::new(),
             active_session: None,
+            observer_tabs,
+            active_observer: None,
+            observations,
             trust_confirming: false,
             trust_error: None,
             grid: (80, 24),
             early_output: HashMap::new(),
             early_close: HashMap::new(),
             removed: HashSet::new(),
-            _tasks: vec![output, listener],
+            _tasks: vec![output, listener, observation_updates],
         };
         store.refresh(cx);
         store
@@ -249,6 +279,12 @@ impl Store {
         } else {
             self.route = route;
             self.form = None;
+            if self.route == Route::Terminal
+                && self.active_session.is_none()
+                && self.active_observer.is_none()
+            {
+                self.active_observer = self.observer_tabs.first().map(|host| host.id.clone());
+            }
         }
         cx.notify();
     }
@@ -512,12 +548,16 @@ impl Store {
     }
 
     pub fn active(&self) -> Option<&Session> {
+        if self.active_observer.is_some() && self.route == Route::Terminal {
+            return None;
+        }
         self.active_session
             .as_deref()
             .and_then(|id| self.session(id))
     }
 
     pub fn set_active(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.active_observer = None;
         self.active_session = id;
         cx.notify();
     }
@@ -525,6 +565,7 @@ impl Store {
     /// Switches to a tab. Coming back to an SSH tab whose connection dropped
     /// reconnects it once; trust prompts still wait for the user.
     pub fn activate_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.active_observer = None;
         self.active_session = Some(id.to_string());
         self.route = Route::Terminal;
         let dropped = self
@@ -532,6 +573,46 @@ impl Store {
             .is_some_and(|session| session.kind == SessionKind::Ssh && session.status.is_held());
         if dropped {
             self.retry_active(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_observer(&mut self, host: ObservedHost, select: bool, cx: &mut Context<Self>) {
+        let id = host.id.clone();
+        match self.observer_tabs.iter_mut().find(|tab| tab.id == id) {
+            Some(tab) => *tab = host,
+            None => self.observer_tabs.push(host),
+        }
+        if select {
+            self.active_observer = Some(id);
+            self.route = Route::Terminal;
+            self.form = None;
+        }
+        cx.notify();
+    }
+
+    pub fn close_observer(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.observer_tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        self.observer_tabs.remove(index);
+        if self.active_observer.as_deref() == Some(id) {
+            self.active_observer = index
+                .checked_sub(1)
+                .and_then(|index| self.observer_tabs.get(index))
+                .or_else(|| {
+                    self.active_session
+                        .is_none()
+                        .then(|| self.observer_tabs.first())
+                        .flatten()
+                })
+                .map(|tab| tab.id.clone());
+        }
+        if self.sessions.is_empty()
+            && self.observer_tabs.is_empty()
+            && self.route == Route::Terminal
+        {
+            self.route = Route::Connections;
         }
         cx.notify();
     }
@@ -560,6 +641,7 @@ impl Store {
             _terminal_events: None,
         });
         self.active_session = Some(id.clone());
+        self.active_observer = None;
         self.route = Route::Terminal;
         cx.notify();
         id
@@ -976,7 +1058,12 @@ impl Store {
             }
         }
         if self.sessions.is_empty() && self.route == Route::Terminal {
-            self.route = Route::Connections;
+            if self.active_observer.is_none() {
+                self.active_observer = self.observer_tabs.first().map(|tab| tab.id.clone());
+            }
+            if self.active_observer.is_none() {
+                self.route = Route::Connections;
+            }
         }
         cx.notify();
     }
@@ -1036,6 +1123,7 @@ impl Store {
         match (existing, host_id) {
             (Some(id), _) => {
                 self.active_session = Some(id.clone());
+                self.active_observer = None;
                 self.route = Route::Terminal;
                 self.write_session(&id, format!("{command}\n"), cx);
                 cx.notify();
@@ -1112,5 +1200,61 @@ fn auth_parts(
             password,
         }) => (Some(password), Some(private_key), passphrase),
         None => (None, None, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn mcp_observers_share_a_host_tab_without_claiming_a_shell() {
+        let app = AppHandle::default();
+        let directory = tempfile::tempdir().unwrap();
+        app.manage(crate::store::test_pool(&directory));
+        app.manage(McpState::default());
+        app.manage(TerminalOutput::default());
+        let cx = TestAppContext::single();
+        let handle = app.clone();
+        let store = cx.update(|cx| cx.new(|cx| Store::new(handle, cx)));
+        let first = cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.add_pending("Host".into(), SessionKind::Ssh, None, cx)
+            })
+        });
+        let second = cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.add_pending("Host (2)".into(), SessionKind::Ssh, None, cx)
+            })
+        });
+        let host = ObservedHost {
+            id: "host".into(),
+            name: "Host".into(),
+            target: "user@host:22".into(),
+        };
+        let log = app.state::<McpState>().observations.clone();
+        let run = log.start("1".into(), host.clone(), "first", false);
+        let other = log.start("2".into(), host.clone(), "second", true);
+        app.emit("mcp_observation_opened", host.clone()).unwrap();
+        app.emit("mcp_observation_opened", host.clone()).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                assert_eq!(store.observer_tabs.len(), 1);
+                assert_eq!(store.active().map(|session| &session.id), Some(&second));
+                store.open_observer(host.clone(), true, cx);
+                assert!(store.active().is_none());
+                assert_eq!(store.sessions.len(), 2);
+                assert!(store.session(&first).is_some());
+                store.close_observer(&host.id, cx);
+                assert!(store.observer_tabs.is_empty());
+                assert_eq!(store.active().map(|session| &session.id), Some(&second));
+                assert!(log.runs().iter().all(|run| run.phase().active()));
+                store.open_observer(host, true, cx);
+                assert_eq!(store.observer_tabs.len(), 1);
+                assert_eq!(log.runs().len(), 2);
+            })
+        });
+        drop((run, other));
     }
 }

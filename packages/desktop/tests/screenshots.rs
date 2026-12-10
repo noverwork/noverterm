@@ -334,6 +334,52 @@ mod shots {
             stage.settle(Duration::from_millis(300));
             stage.shoot("assistant");
         }
+
+        let out = stage.out.clone();
+        drop(stage);
+        let mut stage = open_stage(&app, out, 1200., 800.);
+        stage.store(|store, cx| store.connect_local(None, None, cx));
+        app.emit(
+            "mcp_observation_opened",
+            serde_json::json!({ "id": "api-01", "name": "API-01", "target": "deploy@10.0.0.11:22" }),
+        )
+        .expect("open observer tab");
+        stage.settle(Duration::from_millis(200));
+        let (previous, text) = stage.store(|store, cx| {
+            let host = store.observer_tabs.first().expect("observer tab").clone();
+            let previous = store
+                .observations
+                .start("demo-ls".into(), host.clone(), "ls", false);
+            let run = store.observations.start(
+                "demo-text".into(),
+                host.clone(),
+                "uptime && df -h",
+                false,
+            );
+            store.open_observer(host, true, cx);
+            (previous, run)
+        });
+        previous.running();
+        previous.data(b"app  config  logs  releases\n");
+        text.running();
+        text.data(b" 09:42:11 up 12 days,  3:49,  2 users,  load average: 0.18, 0.21, 0.17\nFilesystem      Size  Used Avail Use% Mounted on\n/dev/sda2        80G   32G   48G  40% /\n");
+        text.data(b"df: /run/user/1001: Permission denied\n");
+        stage.settle(Duration::from_millis(300));
+        stage.shoot("mcp-observer-output");
+
+        let pty = stage.store(|store, _| {
+            let host = store.observer_tabs.first().expect("observer tab").clone();
+            store
+                .observations
+                .start("demo-pty".into(), host, "top", true)
+        });
+        pty.running();
+        pty.data(b"\x1b[?1049h\x1b[Htop - 09:42:11 up 12 days,  3:49,  2 users\r\nTasks: 107 total,   1 running, 106 sleeping\r\n\x1b[7m    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM COMMAND     \x1b[0m\r\n    591 deploy    20   0  185536  19440  14592 R   1.7   0.2 top\r\n");
+        stage.settle(Duration::from_millis(300));
+        stage.shoot("mcp-observer-pty");
+        drop((previous, text, pty));
+        stage.settle(Duration::from_millis(300));
+        stage.shoot("mcp-observer-idle");
     }
 
     /// The landing page's screenshots (docs/assets/shots), in English with demo

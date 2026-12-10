@@ -3,6 +3,7 @@
 pub mod bridge;
 pub mod i18n;
 pub mod icons;
+mod mcp_observer;
 pub mod shell;
 pub mod stencil;
 pub mod store;
@@ -48,6 +49,7 @@ pub fn init(app: AppHandle, cx: &mut App) {
     let store = cx.new(|cx| store::Store::new(app, cx));
     cx.set_global(store::Globals { store });
     shell::bind_keys(cx);
+    mcp_observer::bind_keys(cx);
     terminal::bind_keys(cx);
 }
 

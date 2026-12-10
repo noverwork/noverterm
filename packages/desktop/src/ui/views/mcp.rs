@@ -371,12 +371,19 @@ pub struct StatusLine {
     open: bool,
     error: Option<SharedString>,
     _subscription: Subscription,
+    _observer_subscription: Subscription,
 }
 
 impl StatusLine {
     pub fn new(events: Entity<McpEvents>, cx: &mut Context<Self>) -> Self {
+        let store = store(cx);
         Self {
-            store: store(cx),
+            _observer_subscription: cx.observe(&store, |this, _, cx| {
+                if this.open {
+                    cx.notify();
+                }
+            }),
+            store,
             _subscription: cx.observe(&events, |_, _, cx| cx.notify()),
             events,
             open: false,
@@ -452,6 +459,44 @@ impl StatusLine {
         let mut body = v_flex().gap_4().p_3();
         if let Some(error) = &self.error {
             body = body.child(div().text_color(theme::RED_TEXT).child(error.clone()));
+        }
+        let mut seen_hosts = HashSet::new();
+        let observed: Vec<_> = self
+            .store
+            .read(cx)
+            .observations
+            .runs()
+            .into_iter()
+            .rev()
+            .filter(|run| seen_hosts.insert(run.host.id.clone()))
+            .map(|run| run.host.clone())
+            .collect();
+        if !observed.is_empty() {
+            body = body.child(
+                section(t("SSH observations")).child(
+                    v_flex()
+                        .id("observed-hosts")
+                        .max_h(px(160.))
+                        .overflow_y_scroll()
+                        .children(observed.into_iter().map(|host| {
+                            row()
+                                .child(div().flex_1().min_w_0().truncate().child(host.name.clone()))
+                                .child(
+                                    Button::new(SharedString::from(format!("observe-{}", host.id)))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(t("Observe"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open = false;
+                                            this.store.update(cx, |store, cx| {
+                                                store.open_observer(host.clone(), true, cx)
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                        })),
+                ),
+            );
         }
         if !events.live.running.is_empty() {
             body = body.child(
@@ -724,7 +769,10 @@ const TOOLS: [(&str, &str); 23] = [
         "start_command",
         "Starts a long-running or interactive command.",
     ),
-    ("read_command", "Reads a started command's new output."),
+    (
+        "read_command",
+        "Reads a started command's new output and desktop interventions.",
+    ),
     ("write_command", "Sends input to a started command."),
     ("stop_command", "Stops a started command."),
     ("list_terminals", "Lists open terminal tabs."),

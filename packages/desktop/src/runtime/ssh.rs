@@ -1,6 +1,7 @@
 mod authentication;
 mod exec;
 mod jump;
+pub(crate) mod observation;
 mod sftp;
 mod shell;
 
@@ -26,10 +27,10 @@ use authentication::{authenticate_session, client_config, map_connect_error};
 use shell::{read_loop, run_shell_write_loop, SSH_WRITE_QUEUE_CAPACITY};
 
 pub(crate) use authentication::ClientHandler;
-pub use exec::{
-    exec_command, open_sftp, spawn_command, transfer, BackgroundCommand, ExecOutput, ExecTarget,
-    RemoteSftp,
-};
+#[cfg(test)]
+pub(crate) use exec::test_interrupt_receiver;
+pub(crate) use exec::{exec_command, spawn_command};
+pub use exec::{open_sftp, transfer, BackgroundCommand, ExecOutput, ExecTarget, RemoteSftp};
 pub use jump::SshHopInput;
 pub(crate) use jump::{auth_method, open_transport, OpenTransportError};
 

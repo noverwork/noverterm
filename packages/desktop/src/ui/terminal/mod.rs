@@ -5,6 +5,8 @@ mod images;
 pub mod keys;
 mod paint;
 
+pub(super) use paint::observed_terminal;
+
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{mpsc, Arc};
@@ -558,14 +560,6 @@ impl TerminalView {
             num_cols: self.grid.cols as u16,
             cell_width: f32::from(self.cell.width) as u16,
             cell_height: f32::from(self.cell.height) as u16,
-        }
-    }
-
-    fn font(&self) -> Font {
-        // Glyphs the chosen font lacks (CJK, mostly) still come from the bundled font.
-        Font {
-            fallbacks: Some(FontFallbacks::from_fonts(vec![FONT_FAMILY.to_string()])),
-            ..font(self.config.font_family.clone())
         }
     }
 
@@ -1513,6 +1507,14 @@ impl Render for TerminalView {
             .when(self.search_open, |terminal| {
                 terminal.child(self.render_search(cx))
             })
+    }
+}
+
+fn terminal_font(config: &TerminalConfig) -> Font {
+    // Glyphs the chosen font lacks (CJK, mostly) still come from the bundled font.
+    Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec![FONT_FAMILY.to_string()])),
+        ..font(config.font_family.clone())
     }
 }
 
