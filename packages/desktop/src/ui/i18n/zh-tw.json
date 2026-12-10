@@ -456,6 +456,8 @@
  "Let AI read local terminals without asking": "讓 AI 不經詢問讀取本機終端機",
  "AI reads local terminals without asking": "AI 讀取本機終端機不會詢問",
  "Ask before AI reads a local terminal": "AI 讀取本機終端機前會詢問",
+ "Observation mode": "觀察模式",
+ "Show MCP SSH commands and output in real time": "即時顯示 MCP 執行的 SSH 指令與輸出",
  "Font": "字型",
  "Font size": "字型大小",
  "Scrollback": "回捲行數",

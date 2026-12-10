@@ -60,6 +60,7 @@ pub(crate) async fn exec_command(
     observing.enable_controls(control);
 
     let mut output = ExecOutput::default();
+    let mut interrupts_sent = 0;
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let mut rejected = false;
     let collect = async {
@@ -90,12 +91,12 @@ pub(crate) async fn exec_command(
     let finished = timeout(run_timeout, async {
         tokio::select! {
             _ = collect => (),
-            _ = run_interrupts(&write, &observing, interrupts, None, None) => (),
+            _ = run_interrupts(&write, &observing, interrupts, None, || interrupts_sent += 1) => (),
         }
     })
     .await
     .is_ok();
-    output.interrupts_sent = observing.interrupts_sent();
+    output.interrupts_sent = interrupts_sent;
     let timeout_error = (!finished).then(|| {
         let mut message = format!(
             "The command did not finish within {} seconds and was stopped",
@@ -207,29 +208,31 @@ async fn run_interrupts(
     writer: &ExecWriter,
     observing: &Observing,
     mut requests: mpsc::Receiver<ControlReply>,
-    pty_input: Option<&Mutex<()>>,
-    background: Option<(&StdMutex<BackgroundState>, &Notify)>,
+    pty_input: Option<(&Mutex<()>, &StdMutex<BackgroundState>)>,
+    mut on_interrupt: impl FnMut(),
 ) {
     while let Some(reply) = requests.recv().await {
-        let input_guard = match pty_input {
-            Some(input) => Some(input.lock().await),
-            None => None,
+        let (_input_guard, use_pty_input) = match pty_input {
+            Some((gate, state)) => {
+                let guard = gate.lock().await;
+                (Some(guard), !state.lock().unwrap().stdin_closed)
+            }
+            None => (None, false),
         };
         if !observing.accepts_controls() {
-            let _ = reply.send(Err("The command already finished".to_string()));
+            let _ = reply.send(Err(
+                "The command is no longer accepting controls".to_string()
+            ));
             continue;
         }
-        let sent = if input_guard.is_some() && !observing.stdin_closed() {
+        let sent = if use_pty_input {
             writer.data(&b"\x03"[..]).await
         } else {
             writer.signal(Sig::INT).await
         };
         if sent.is_ok() {
             observing.interrupt_sent();
-            if let Some((state, changed)) = background {
-                state.lock().unwrap().interrupts_sent += 1;
-                changed.notify_waiters();
-            }
+            on_interrupt();
         }
         let _ = reply.send(sent.map_err(|error| format!("Could not send interrupt: {error}")));
     }
@@ -406,6 +409,7 @@ struct BackgroundState {
     output: Vec<u8>,
     dropped: bool,
     finished: bool,
+    stdin_closed: bool,
     exit_status: Option<u32>,
     exit_signal: Option<String>,
     desktop_inputs: usize,
@@ -413,6 +417,13 @@ struct BackgroundState {
 }
 
 impl BackgroundState {
+    fn accepts_input(&self) -> bool {
+        !self.finished
+            && !self.stdin_closed
+            && self.exit_status.is_none()
+            && self.exit_signal.is_none()
+    }
+
     fn push(&mut self, data: &[u8]) {
         self.output.extend_from_slice(data);
         let excess = self.output.len().saturating_sub(BACKGROUND_OUTPUT_LIMIT);
@@ -480,7 +491,10 @@ pub(crate) async fn spawn_command(
         let write_error = tokio::select! {
             _ = read_output => None,
             error = run_background_input(&write, &observing, input_rx, &input_gate, tty, &task_state, &task_changed) => error,
-            _ = run_interrupts(&write, &observing, interrupts, tty.then_some(&input_gate), Some((&task_state, &task_changed))) => None,
+            _ = run_interrupts(&write, &observing, interrupts, tty.then_some((&input_gate, &*task_state)), || {
+                task_state.lock().unwrap().interrupts_sent += 1;
+                task_changed.notify_waiters();
+            }) => None,
         };
         let phase = {
             let mut state = task_state.lock().unwrap();
@@ -530,7 +544,8 @@ async fn run_background_input(
                 (line.into_bytes(), false, Some(reply))
             }
         };
-        if !observing.accepts_controls() || observing.stdin_closed() {
+        let accepts_input = state.lock().unwrap().accepts_input();
+        if !accepts_input || (reply.is_some() && !observing.accepts_controls()) {
             if let Some(reply) = reply {
                 let _ = reply.send(Err("The command is no longer accepting input".to_string()));
             }
@@ -545,6 +560,7 @@ async fn run_background_input(
             }
             if close_stdin {
                 writer.eof().await?;
+                state.lock().unwrap().stdin_closed = true;
                 observing.input_sent(true);
             }
             Ok::<_, russh::Error>(())

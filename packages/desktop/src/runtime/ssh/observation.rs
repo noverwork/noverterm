@@ -1,7 +1,7 @@
 //! In-memory mirror of MCP SSH commands. The agent's result buffers are separate.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -24,11 +24,12 @@ const COMPLETED_LIMIT: usize = 20;
 #[derive(Clone, Default)]
 pub struct ObservationLog {
     state: Arc<Mutex<Log>>,
-    changed: watch::Sender<()>,
+    changed: watch::Sender<u64>,
 }
 
 #[derive(Default)]
 struct Log {
+    disabled: bool,
     runs: Vec<Arc<Observation>>,
     completed: VecDeque<String>,
 }
@@ -67,7 +68,7 @@ impl CommandPhase {
 
 struct ObservedState {
     phase: CommandPhase,
-    output: Output,
+    output: Option<Output>,
     stdin_writes: usize,
     stdin_closed: bool,
     control: Option<DesktopControl>,
@@ -138,12 +139,35 @@ impl PtyFrame {
 }
 
 impl ObservationLog {
-    pub fn subscribe(&self) -> watch::Receiver<()> {
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        let mut log = self.state.lock().unwrap();
+        if enabled {
+            log.disabled = false;
+        } else if !log.disabled {
+            log.disabled = true;
+            for run in log.runs.drain(..) {
+                let mut state = run.state.lock().unwrap();
+                state.output = None;
+                state.control = None;
+                state.revision += 1;
+            }
+            log.completed.clear();
+            // A receiver can miss intermediate notifications after a quick off/on.
+            self.changed.send_modify(|generation| *generation += 1);
+        }
     }
 
     pub fn runs(&self) -> Vec<Arc<Observation>> {
         self.state.lock().unwrap().runs.clone()
+    }
+
+    pub(crate) fn tab_runs(&self) -> (u64, Vec<Arc<Observation>>) {
+        let log = self.state.lock().unwrap();
+        (*self.changed.borrow(), log.runs.clone())
     }
 
     pub(crate) fn control(&self, id: &str) -> Result<DesktopControl, String> {
@@ -160,6 +184,13 @@ impl ObservationLog {
     }
 
     pub fn start(&self, id: String, host: ObservedHost, command: &str, tty: bool) -> Observing {
+        let mut log = self.state.lock().unwrap();
+        if log.disabled {
+            return Observing {
+                log: self.clone(),
+                run: None,
+            };
+        }
         let run = Arc::new(Observation {
             id,
             host,
@@ -167,11 +198,11 @@ impl ObservationLog {
             started_at: Utc::now(),
             state: Mutex::new(ObservedState {
                 phase: CommandPhase::Connecting,
-                output: if tty {
+                output: Some(if tty {
                     Output::Pty(Box::new(Pty::new()))
                 } else {
                     Output::Text(TextTail::default())
-                },
+                }),
                 stdin_writes: 0,
                 stdin_closed: false,
                 control: None,
@@ -180,23 +211,26 @@ impl ObservationLog {
                 revision: 0,
             }),
         });
-        self.state.lock().unwrap().runs.push(run.clone());
-        self.changed.send_replace(());
+        log.runs.push(run.clone());
+        self.changed.send_modify(|_| {});
         Observing {
             log: self.clone(),
-            run,
+            run: Some(run),
         }
     }
 
-    fn completed(&self, id: &str) {
+    fn completed(&self, run: &Arc<Observation>) {
         let mut state = self.state.lock().unwrap();
-        state.completed.push_back(id.to_string());
+        if !state.runs.iter().any(|entry| Arc::ptr_eq(entry, run)) {
+            return;
+        }
+        state.completed.push_back(run.id.clone());
         if state.completed.len() > COMPLETED_LIMIT {
             if let Some(oldest) = state.completed.pop_front() {
                 state.runs.retain(|run| run.id != oldest);
             }
         }
-        self.changed.send_replace(());
+        self.changed.send_modify(|_| {});
     }
 }
 
@@ -207,7 +241,7 @@ impl Observation {
 
     pub fn snapshot(&self, since: Option<u64>) -> Option<ObservationSnapshot> {
         let mut state = self.state.lock().unwrap();
-        if let Output::Pty(pty) = &mut state.output {
+        if let Some(Output::Pty(pty)) = &mut state.output {
             if pty.flush_expired() {
                 state.revision += 1;
             }
@@ -216,11 +250,15 @@ impl Observation {
             return None;
         }
         let output = match &state.output {
-            Output::Text(output) => ObservationOutput::Text {
+            Some(Output::Text(output)) => ObservationOutput::Text {
                 bytes: output.bytes.iter().copied().collect(),
                 truncated: output.truncated,
             },
-            Output::Pty(pty) => ObservationOutput::Pty(Arc::new(pty.frame())),
+            Some(Output::Pty(pty)) => ObservationOutput::Pty(Arc::new(pty.frame())),
+            None => ObservationOutput::Text {
+                bytes: Vec::new(),
+                truncated: false,
+            },
         };
         Some(ObservationSnapshot {
             revision: state.revision,
@@ -243,10 +281,19 @@ impl Observation {
 /// Owned by the SSH execution future or its background reader task.
 pub struct Observing {
     log: ObservationLog,
-    run: Arc<Observation>,
+    run: Option<Arc<Observation>>,
 }
 
 impl Observing {
+    pub(crate) fn id(&self) -> Option<&str> {
+        self.run.as_ref().map(|run| run.id.as_str())
+    }
+
+    fn state(&self) -> Option<MutexGuard<'_, ObservedState>> {
+        let state = self.run.as_ref()?.state.lock().unwrap();
+        state.output.is_some().then_some(state)
+    }
+
     pub fn running(&self) {
         self.mark_running(None);
     }
@@ -256,55 +303,57 @@ impl Observing {
     }
 
     fn mark_running(&self, control: Option<DesktopControl>) {
-        let mut state = self.run.state.lock().unwrap();
+        let Some(mut state) = self.state() else {
+            return;
+        };
         state.phase = CommandPhase::Running;
         state.control = control;
         state.revision += 1;
-        self.log.changed.send_replace(());
+        self.log.changed.send_modify(|_| {});
     }
 
     pub(super) fn disable_controls(&self) {
-        let mut state = self.run.state.lock().unwrap();
-        if state.control.take().is_some() {
-            state.revision += 1;
+        if let Some(mut state) = self.state() {
+            if state.control.take().is_some() {
+                state.revision += 1;
+            }
         }
     }
 
     pub(super) fn accepts_controls(&self) -> bool {
-        self.run.state.lock().unwrap().control.is_some()
-    }
-
-    pub(super) fn stdin_closed(&self) -> bool {
-        self.run.state.lock().unwrap().stdin_closed
+        self.state().is_some_and(|state| state.control.is_some())
     }
 
     pub(super) fn desktop_input_sent(&self) {
-        let mut state = self.run.state.lock().unwrap();
-        state.desktop_inputs += 1;
-        state.revision += 1;
+        if let Some(mut state) = self.state() {
+            state.desktop_inputs += 1;
+            state.revision += 1;
+        }
     }
 
     pub(super) fn interrupt_sent(&self) {
-        let mut state = self.run.state.lock().unwrap();
-        state.interrupts_sent += 1;
-        state.revision += 1;
-    }
-
-    pub(super) fn interrupts_sent(&self) -> usize {
-        self.run.state.lock().unwrap().interrupts_sent
+        if let Some(mut state) = self.state() {
+            state.interrupts_sent += 1;
+            state.revision += 1;
+        }
     }
 
     pub fn data(&self, bytes: &[u8]) {
-        let mut state = self.run.state.lock().unwrap();
+        let Some(mut state) = self.state() else {
+            return;
+        };
         match &mut state.output {
-            Output::Text(output) => output.append(bytes),
-            Output::Pty(pty) => pty.parser.advance(&mut pty.term, bytes),
+            Some(Output::Text(output)) => output.append(bytes),
+            Some(Output::Pty(pty)) => pty.parser.advance(&mut pty.term, bytes),
+            None => return,
         }
         state.revision += 1;
     }
 
     pub fn input_sent(&self, eof: bool) {
-        let mut state = self.run.state.lock().unwrap();
+        let Some(mut state) = self.state() else {
+            return;
+        };
         if eof {
             state.stdin_closed = true;
         } else {
@@ -314,18 +363,21 @@ impl Observing {
     }
 
     pub fn finish(&self, phase: CommandPhase) {
-        let mut state = self.run.state.lock().unwrap();
+        let Some(run) = &self.run else { return };
+        let Some(mut state) = self.state() else {
+            return;
+        };
         if !state.phase.active() {
             return;
         }
-        if let Output::Pty(pty) = &mut state.output {
+        if let Some(Output::Pty(pty)) = &mut state.output {
             pty.parser.stop_sync(&mut pty.term);
         }
         state.phase = phase;
         state.control = None;
         state.revision += 1;
         drop(state);
-        self.log.completed(&self.run.id);
+        self.log.completed(run);
     }
 }
 

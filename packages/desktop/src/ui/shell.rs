@@ -237,7 +237,7 @@ impl Shell {
                 .and_then(|index| store.observer_tabs.get(index))
                 .cloned()
             {
-                store.open_observer(host, true, cx);
+                store.open_observer(&host.id, cx);
             }
         });
     }
@@ -783,7 +783,7 @@ impl Shell {
             .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.store
-                    .update(cx, |store, cx| store.open_observer(host.clone(), true, cx));
+                    .update(cx, |store, cx| store.open_observer(&host.id, cx));
             }))
             .child(div().min_w_0().flex_1().truncate().child(label))
             .child(

@@ -75,6 +75,7 @@ const FORWARD_START_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct McpState {
     pub(crate) observations: ObservationLog,
+    settings_update: Mutex<()>,
     server: Mutex<Option<RunningServer>>,
     pending: StdMutex<HashMap<String, oneshot::Sender<McpDecision>>>,
     /// Commands started with `start_command`, by id.
@@ -107,6 +108,12 @@ pub struct McpSettings {
     /// Let MCP clients read local terminal tabs without asking.
     #[serde(default)]
     pub allow_local_terminal: bool,
+    #[serde(default = "observation_enabled_by_default")]
+    pub observation_enabled: bool,
+}
+
+fn observation_enabled_by_default() -> bool {
+    true
 }
 
 impl Default for McpSettings {
@@ -114,6 +121,7 @@ impl Default for McpSettings {
         Self {
             port: DEFAULT_PORT,
             allow_local_terminal: false,
+            observation_enabled: observation_enabled_by_default(),
         }
     }
 }
@@ -191,10 +199,22 @@ pub async fn mcp_status(app: AppHandle) -> Result<McpStatus, String> {
 }
 
 pub async fn mcp_configure(app: AppHandle, settings: McpSettings) -> Result<McpStatus, String> {
+    update_settings(app, |current| *current = settings).await
+}
+
+pub(crate) async fn update_settings(
+    app: AppHandle,
+    change: impl FnOnce(&mut McpSettings) + Send,
+) -> Result<McpStatus, String> {
+    let state = app.state::<McpState>();
+    let _update = state.settings_update.lock().await;
     let previous = load_settings(&app).await?;
+    let mut settings = previous;
+    change(&mut settings);
     save_settings(&app, settings).await?;
+    state.observations.set_enabled(settings.observation_enabled);
     // A toggle alone must not drop the clients connected to the running server.
-    let running = app.state::<McpState>().server.lock().await.is_some();
+    let running = state.server.lock().await.is_some();
     let error = if running && previous.port == settings.port {
         None
     } else {
@@ -230,6 +250,8 @@ async fn save_settings(app: &AppHandle, settings: McpSettings) -> Result<(), Str
 
 /// Replaces the token and restarts the server; clients set up with the old one stop working.
 pub async fn mcp_regenerate_token(app: AppHandle) -> Result<McpStatus, String> {
+    let state = app.state::<McpState>();
+    let _update = state.settings_update.lock().await;
     crate::store::settings::delete_setting(TOKEN_SETTING.to_string(), app.state()).await?;
     let error = apply(&app, load_settings(&app).await?).await.err();
     status(&app, error).await
@@ -306,6 +328,8 @@ fn notify_changed(app: &AppHandle) {
 /// Starts the server at launch. It listens on loopback only and every
 /// request needs the bearer token, so it always runs.
 pub async fn start(app: AppHandle) {
+    let state = app.state::<McpState>();
+    let _update = state.settings_update.lock().await;
     let settings = match load_settings(&app).await {
         Ok(settings) => settings,
         Err(error) => {
@@ -313,6 +337,7 @@ pub async fn start(app: AppHandle) {
             McpSettings::default()
         }
     };
+    state.observations.set_enabled(settings.observation_enabled);
     if let Err(error) = apply(&app, settings).await {
         warn!(error, "MCP server did not start");
     }
@@ -904,8 +929,10 @@ fn observe_command(
     let observing = app
         .state::<McpState>()
         .observations
-        .start(id, host.clone(), command, tty);
-    let _ = app.emit("mcp_observation_opened", host);
+        .start(id, host, command, tty);
+    if let Some(id) = observing.id() {
+        let _ = app.emit("mcp_observation_opened", id);
+    }
     observing
 }
 
@@ -1103,19 +1130,16 @@ async fn approve(
                     let pool = app.state::<DbPool>().inner().clone();
                     set_ai_access(pool, host_id, AiAccess::Allow).await
                 }
-                Remember::LocalTerminal => match load_settings(app).await {
-                    Ok(settings) => {
-                        save_settings(
-                            app,
-                            McpSettings {
-                                allow_local_terminal: true,
-                                ..settings
-                            },
-                        )
-                        .await
+                Remember::LocalTerminal => {
+                    let _update = state.settings_update.lock().await;
+                    match load_settings(app).await {
+                        Ok(mut settings) => {
+                            settings.allow_local_terminal = true;
+                            save_settings(app, settings).await
+                        }
+                        Err(error) => Err(error),
                     }
-                    Err(error) => Err(error),
-                },
+                }
                 Remember::Nothing => Ok(()),
             };
             match saved {
@@ -2010,6 +2034,54 @@ mod tests {
         assert!(find_host(&hosts, "cache").is_err());
     }
 
+    #[tokio::test]
+    async fn observation_setting_defaults_on_and_applies_at_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::store::test_pool(&directory);
+        let app = AppHandle::default();
+        app.manage(pool.clone());
+        app.manage(McpState::default());
+        crate::store::settings::set_setting(
+            shared::Setting {
+                key: SETTING_KEY.to_string(),
+                value: json!({ "port": 0, "allow_local_terminal": false }).to_string(),
+            },
+            app.state(),
+        )
+        .await
+        .unwrap();
+        start(app.clone()).await;
+        let state = app.state::<McpState>();
+        let port = state.server.lock().await.as_ref().unwrap().port;
+        let before = mcp_status(app.clone()).await.unwrap();
+        assert!(before.settings.observation_enabled);
+        assert!(McpSettings::default().observation_enabled);
+        let after = update_settings(app.clone(), |settings| settings.observation_enabled = false)
+            .await
+            .unwrap();
+        assert!(!after.settings.observation_enabled);
+        assert!(after.running);
+        assert_eq!(after.token, before.token);
+        assert_eq!(state.server.lock().await.as_ref().unwrap().port, port);
+        drop(state.server.lock().await.take());
+
+        let restarted = AppHandle::default();
+        restarted.manage(pool);
+        restarted.manage(McpState::default());
+        start(restarted.clone()).await;
+        let state = restarted.state::<McpState>();
+        let run = observe_command(
+            &restarted,
+            "after restart".into(),
+            &host("web", None),
+            "ls",
+            true,
+        );
+        assert!(run.id().is_none());
+        assert!(state.observations.runs().is_empty());
+        drop(state.server.lock().await.take());
+    }
+
     struct TestServer {
         app: AppHandle,
         url: String,
@@ -2637,6 +2709,66 @@ mod tests {
             ("other", "quick")
         );
         assert!(matches!(run.phase(), CommandPhase::Finished(0)));
+
+        let start_screen = || async {
+            start_command(&app.app, "box", "screen", true)
+                .await
+                .unwrap()
+                .strip_prefix("Started. Command id: ")
+                .unwrap()
+                .to_string()
+        };
+        let observed = start_screen().await;
+        let index = log.runs().len() - 1;
+        snapshot_when(&log, index, frame_starts_with("First")).await;
+        let previous = log.runs()[index].clone();
+        log.set_enabled(false);
+        assert!(log.runs().is_empty());
+        let saved = previous.snapshot(None).unwrap();
+        assert!(matches!(saved.output, ObservationOutput::Text { bytes, .. } if bytes.is_empty()));
+        assert!(!saved.can_send_input && !saved.can_interrupt);
+        let unobserved = start_screen().await;
+
+        for id in [&observed, &unobserved] {
+            assert!(mcp_interrupt_command(app.app.clone(), id.clone())
+                .await
+                .is_err());
+            assert!(
+                mcp_send_command_input(app.app.clone(), id.clone(), "desktop".into())
+                    .await
+                    .is_err()
+            );
+            write_command(&app.app, id, "agent continues\n", true)
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let output = read_command(&app.app, id, Duration::from_millis(200))
+                        .await
+                        .unwrap();
+                    if output.contains(r#"received "agent continues\n""#) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("agent input reaches the existing SSH channel");
+            assert!(log.runs().is_empty());
+        }
+        let result = run_command(&app.app, "box", "quick", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(result.contains("exit status: 0") && result.contains("early stdout"));
+        assert!(log.runs().is_empty());
+
+        log.set_enabled(true);
+        stop_command(&app.app, &observed).unwrap();
+        stop_command(&app.app, &unobserved).unwrap();
+        assert!(log.runs().is_empty());
+        let next = start_screen().await;
+        snapshot_when(&log, 0, frame_starts_with("First")).await;
+        assert_eq!(log.runs()[0].id, next);
+        stop_command(&app.app, &next).unwrap();
         ssh.abort();
     }
 

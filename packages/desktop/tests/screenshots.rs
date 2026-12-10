@@ -157,7 +157,10 @@ mod shots {
                 .await
                 .expect("known host");
             // The default port may belong to a running noverterm.
-            let mcp = desktop_lib::mcp::McpSettings { port: 47399, allow_local_terminal: false };
+            let mcp = desktop_lib::mcp::McpSettings {
+                port: 47399,
+                ..Default::default()
+            };
             if let Err(error) = desktop_lib::mcp::mcp_configure(app.clone(), mcp).await {
                 println!("screenshots: MCP server not started: {error}");
             }
@@ -339,24 +342,21 @@ mod shots {
         drop(stage);
         let mut stage = open_stage(&app, out, 1200., 800.);
         stage.store(|store, cx| store.connect_local(None, None, cx));
-        app.emit(
-            "mcp_observation_opened",
-            serde_json::json!({ "id": "api-01", "name": "API-01", "target": "deploy@10.0.0.11:22" }),
-        )
-        .expect("open observer tab");
-        stage.settle(Duration::from_millis(200));
         let (previous, text) = stage.store(|store, cx| {
-            let host = store.observer_tabs.first().expect("observer tab").clone();
+            let host = || {
+                serde_json::from_value(serde_json::json!({
+                    "id": "api-01", "name": "API-01", "target": "deploy@10.0.0.11:22"
+                }))
+                .expect("observer host")
+            };
             let previous = store
                 .observations
-                .start("demo-ls".into(), host.clone(), "ls", false);
-            let run = store.observations.start(
-                "demo-text".into(),
-                host.clone(),
-                "uptime && df -h",
-                false,
-            );
-            store.open_observer(host, true, cx);
+                .start("demo-ls".into(), host(), "ls", false);
+            let run =
+                store
+                    .observations
+                    .start("demo-text".into(), host(), "uptime && df -h", false);
+            store.open_observer("api-01", cx);
             (previous, run)
         });
         previous.running();
@@ -546,7 +546,10 @@ mod shots {
                     .expect("link");
                 }
 
-                let mcp = desktop_lib::mcp::McpSettings { port: 47322, allow_local_terminal: false };
+                let mcp = desktop_lib::mcp::McpSettings {
+                    port: 47322,
+                    ..Default::default()
+                };
                 desktop_lib::mcp::mcp_configure(app.clone(), mcp).await.expect("MCP server");
 
                 Seeded {

@@ -151,6 +151,7 @@ pub struct Store {
     pub observer_tabs: Vec<ObservedHost>,
     pub active_observer: Option<String>,
     pub observations: ObservationLog,
+    observer_generation: u64,
     pub trust_confirming: bool,
     pub trust_error: Option<String>,
     /// Grid size of the terminal on screen; new sessions start at it.
@@ -210,8 +211,8 @@ impl Store {
                         this.refresh(cx);
                     }
                     if name == "mcp_observation_opened" {
-                        if let Ok(host) = serde_json::from_str(&payload) {
-                            this.open_observer(host, false, cx);
+                        if let Ok(id) = serde_json::from_str::<String>(&payload) {
+                            this.on_observation_opened(&id, cx);
                         }
                     }
                     cx.emit(StoreEvent::Backend(name, payload));
@@ -225,14 +226,21 @@ impl Store {
         let mut changes = observations.subscribe();
         let observation_updates = cx.spawn(async move |this, cx| {
             while changes.changed().await.is_ok() {
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let generation = *changes.borrow_and_update();
+                if this
+                    .update(cx, |this, cx| {
+                        this.reset_observer_tabs(generation);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
         });
+        let (observer_generation, runs) = observations.tab_runs();
         let mut seen_hosts = HashSet::new();
-        let observer_tabs = observations
-            .runs()
+        let observer_tabs = runs
             .into_iter()
             .filter(|run| seen_hosts.insert(run.host.id.clone()))
             .map(|run| run.host.clone())
@@ -254,6 +262,7 @@ impl Store {
             sessions: Vec::new(),
             active_session: None,
             observer_tabs,
+            observer_generation,
             active_observer: None,
             observations,
             trust_confirming: false,
@@ -577,7 +586,31 @@ impl Store {
         cx.notify();
     }
 
-    pub fn open_observer(&mut self, host: ObservedHost, select: bool, cx: &mut Context<Self>) {
+    pub fn open_observer(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        let (generation, runs) = self.observations.tab_runs();
+        self.reset_observer_tabs(generation);
+        let host = runs
+            .iter()
+            .rev()
+            .find(|run| run.host.id == host_id)
+            .map(|run| &run.host)
+            .or_else(|| self.observer_tabs.iter().find(|host| host.id == host_id));
+        if let Some(host) = host.cloned() {
+            self.show_observer(host, true);
+        }
+        cx.notify();
+    }
+
+    fn on_observation_opened(&mut self, id: &str, cx: &mut Context<Self>) {
+        let (generation, runs) = self.observations.tab_runs();
+        self.reset_observer_tabs(generation);
+        if let Some(run) = runs.iter().find(|run| run.id == id) {
+            self.show_observer(run.host.clone(), false);
+        }
+        cx.notify();
+    }
+
+    fn show_observer(&mut self, host: ObservedHost, select: bool) {
         let id = host.id.clone();
         match self.observer_tabs.iter_mut().find(|tab| tab.id == id) {
             Some(tab) => *tab = host,
@@ -588,7 +621,21 @@ impl Store {
             self.route = Route::Terminal;
             self.form = None;
         }
-        cx.notify();
+    }
+
+    fn reset_observer_tabs(&mut self, generation: u64) {
+        if generation <= self.observer_generation {
+            return;
+        }
+        self.observer_generation = generation;
+        self.observer_tabs.clear();
+        self.active_observer = None;
+        if self.route == Route::Terminal && self.active_session.is_none() {
+            self.active_session = self.sessions.last().map(|session| session.id.clone());
+            if self.active_session.is_none() {
+                self.route = Route::Connections;
+            }
+        }
     }
 
     pub fn close_observer(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1235,14 +1282,14 @@ mod tests {
         let log = app.state::<McpState>().observations.clone();
         let run = log.start("1".into(), host.clone(), "first", false);
         let other = log.start("2".into(), host.clone(), "second", true);
-        app.emit("mcp_observation_opened", host.clone()).unwrap();
-        app.emit("mcp_observation_opened", host.clone()).unwrap();
+        app.emit("mcp_observation_opened", "1").unwrap();
+        app.emit("mcp_observation_opened", "2").unwrap();
         cx.run_until_parked();
         cx.update(|cx| {
             store.update(cx, |store, cx| {
                 assert_eq!(store.observer_tabs.len(), 1);
                 assert_eq!(store.active().map(|session| &session.id), Some(&second));
-                store.open_observer(host.clone(), true, cx);
+                store.open_observer(&host.id, cx);
                 assert!(store.active().is_none());
                 assert_eq!(store.sessions.len(), 2);
                 assert!(store.session(&first).is_some());
@@ -1250,11 +1297,35 @@ mod tests {
                 assert!(store.observer_tabs.is_empty());
                 assert_eq!(store.active().map(|session| &session.id), Some(&second));
                 assert!(log.runs().iter().all(|run| run.phase().active()));
-                store.open_observer(host, true, cx);
+                store.open_observer(&host.id, cx);
                 assert_eq!(store.observer_tabs.len(), 1);
                 assert_eq!(log.runs().len(), 2);
             })
         });
-        drop((run, other));
+
+        log.set_enabled(false);
+        app.emit("mcp_observation_opened", "1").unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                assert!(store.observer_tabs.is_empty());
+                assert_eq!(store.active().map(|session| &session.id), Some(&second));
+                store.open_observer(&host.id, cx);
+                assert!(store.observer_tabs.is_empty());
+                store.navigate(Route::Mcp, cx);
+            });
+        });
+
+        log.set_enabled(true);
+        let next = log.start("3".into(), host, "next", false);
+        app.emit("mcp_observation_opened", "3").unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let store = store.read(cx);
+            assert_eq!(store.observer_tabs.len(), 1);
+            assert_eq!(store.route, Route::Mcp);
+            assert!(store.active_observer.is_none());
+        });
+        drop((run, other, next));
     }
 }
